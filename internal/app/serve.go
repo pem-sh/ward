@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 // Package app wires ward-server's dependencies and owns its process lifecycle.
 package app
 
