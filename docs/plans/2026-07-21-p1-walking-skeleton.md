@@ -2530,9 +2530,11 @@ const (
 	uploadURLTTL   = 30 * time.Minute
 	downloadURLTTL = 30 * time.Minute
 
-	// P1 applies the DESIGN.md floor directly. P5 replaces this with a
-	// per-target retention window whose floor is this value.
-	immutabilityFloor = 7 * 24 * time.Hour
+	// Server-set and flat, never derived from client-supplied retention: a
+	// compliance-mode lock cannot be shortened once written, so a number an
+	// API key can influence is a permanent, billable commitment. P5 enforces
+	// this at the storage layer; P1 only records it.
+	immutabilityWindow = 30 * 24 * time.Hour
 )
 
 type beginSnapshotRequest struct {
@@ -2656,7 +2658,7 @@ func (s *Server) handleFinalizeSnapshot(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	committed, err := s.store.CommitSnapshot(r.Context(), id, dev.ID, size, checksum, versionID, time.Now().Add(immutabilityFloor))
+	committed, err := s.store.CommitSnapshot(r.Context(), id, dev.ID, size, checksum, versionID, time.Now().Add(immutabilityWindow))
 	if err != nil {
 		s.writeSnapshotLookupError(w, err, "commit snapshot")
 		return

@@ -142,11 +142,19 @@ detects a deliberately corrupted plist and `--fix` repairs it.
 
 ### P5 — Retention and immutability (app layer)
 
-`immutable_until` is set at creation to `created_at + max(keep-window, 7 days)`. No API path
+`immutable_until` is set at creation to `created_at + 30 days` — a **server-side constant**, not
+derived from the target's `keep_n`. Deriving it from client-supplied retention would put a permanent,
+billable commitment behind an API key; a constant removes that rather than bounding it. No API path
 mutates or deletes a snapshot before that timestamp, and machine credentials structurally cannot
 delete anything at any time. A Postgres-backed background job (river) prunes snapshots past keep-N
 once their immutability has lapsed. `DELETE /v1/targets/{id}` unwatches a target without touching
 its snapshots, which continue to age out under retention.
+
+The consequence to build for: **keep-N is what the system converges to, not a cap during the
+immutability window.** A target with `keep_n=3` and daily backups holds ~30 snapshots for the first
+30 days. Pruning must be written expecting that, and P6's usage accounting has to decide whether
+those extra snapshots count against a user's storage cap — being pushed over a cap by ward's own
+safety margin is not a defensible bill.
 
 river is pgx-native and requires pgx rather than `database/sql`, which is a second reason P1's store
 is built on pgxpool: the first background job would otherwise force the migration anyway.
@@ -156,8 +164,9 @@ were pulled forward, and there is a case for doing so: it is the gate on whether
 own local store — may be labeled anything more than app-layer. Left in beta here because alpha makes
 no storage-layer claim, so there is nothing yet to be wrong about.
 
-**Exit:** a delete attempt with a valid machine credential returns 403; after pruning, exactly N
-snapshots remain and the oldest surviving one is newer than every pruned one.
+**Exit:** a delete attempt with a valid machine credential returns 403; a snapshot still inside its
+immutability window is not pruned even when it is past keep-N; once the window lapses, pruning leaves
+exactly N and the oldest survivor is newer than every pruned one.
 
 ### P6 — Billing (Stripe test mode)
 
