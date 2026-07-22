@@ -5,20 +5,25 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+
+	"github.com/pem-sh/ward/internal/store"
 )
 
 // Server holds the dependencies shared by every HTTP handler.
-type Server struct{}
+type Server struct {
+	store *store.Store
+}
 
-// New builds a Server. Later tasks add dependencies as parameters.
-func New() *Server {
-	return &Server{}
+// New builds a Server over the given store.
+func New(st *store.Store) *Server {
+	return &Server{store: st}
 }
 
 // Routes returns the fully wired API handler.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
+	mux.HandleFunc("POST /v1/signup", s.handleSignup)
 	return mux
 }
 

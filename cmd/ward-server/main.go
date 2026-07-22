@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"os"
 
 	"github.com/pem-sh/ward/internal/server"
+	"github.com/pem-sh/ward/internal/store"
 )
 
 func main() {
@@ -14,8 +16,31 @@ func main() {
 		addr = ":8080"
 	}
 
+	dsn := os.Getenv("WARD_DATABASE_URL")
+	if dsn == "" {
+		slog.Error("WARD_DATABASE_URL is required")
+		os.Exit(1)
+	}
+
+	ctx := context.Background()
+
+	// Migrations run before the pool opens. They take an advisory lock and
+	// use their own connection, and nothing should serve traffic until the
+	// schema they expect actually exists.
+	if err := store.Migrate(ctx, dsn); err != nil {
+		slog.Error("migrate", "error", err)
+		os.Exit(1)
+	}
+
+	st, err := store.Open(ctx, dsn)
+	if err != nil {
+		slog.Error("open store", "error", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+
 	slog.Info("ward-server listening", "addr", addr)
-	if err := http.ListenAndServe(addr, server.New().Routes()); err != nil {
+	if err := http.ListenAndServe(addr, server.New(st).Routes()); err != nil {
 		slog.Error("server exited", "error", err)
 		os.Exit(1)
 	}
