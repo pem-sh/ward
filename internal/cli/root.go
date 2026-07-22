@@ -34,11 +34,7 @@ func authenticatedClient() (*client.Client, error) {
 	return client.New(cfg.ServerURL, cfg.Credential), nil
 }
 
-// Temporary stubs, replaced in Tasks 11 and 12.
-func newBackupCommand() *cobra.Command {
-	return &cobra.Command{Use: "backup", Hidden: true, RunE: func(*cobra.Command, []string) error { return nil }}
-}
-
+// Temporary stub, replaced in Task 12.
 func newRestoreCommand() *cobra.Command {
 	return &cobra.Command{Use: "restore", Hidden: true, RunE: func(*cobra.Command, []string) error { return nil }}
 }
