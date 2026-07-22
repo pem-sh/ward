@@ -42,3 +42,29 @@ services:
       /bin/sh -c "
       aws --endpoint-url http://seaweedfs:8333 s3 mb s3://ward-snapshots || true
       "
+
+  ward-server:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+    environment:
+      WARD_LISTEN_ADDR: ":8080"
+      WARD_DATABASE_URL: "postgres://ward:ward@postgres:5432/ward?sslmode=disable"
+      WARD_S3_ENDPOINT: "http://seaweedfs:8333"
+      WARD_S3_PRESIGN_ENDPOINT: "http://localhost:8333"
+      WARD_S3_REGION: "us-east-1"
+      WARD_S3_BUCKET: "ward-snapshots"
+      WARD_S3_ACCESS_KEY_ID: "wardlocal"
+      WARD_S3_SECRET_ACCESS_KEY: "wardlocalsecret"
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/v1/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
