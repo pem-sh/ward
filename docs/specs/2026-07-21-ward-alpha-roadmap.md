@@ -26,7 +26,7 @@ mocks and appear healthy. If the seam is wrong, it is wrong in phase 6 of 8, aft
 code have been shaped around the assumption that it works.
 
 So P1 delivers a vertical slice instead: ugly, featureless, and real end to end. `ward signup` →
-credential issued → `ward backup ./foo.txt` → bytes in MinIO → `ward restore` → bytes back, with
+credential issued → `ward backup ./foo.txt` → bytes in object storage → `ward restore` → bytes back, with
 an E2E test that proves it. Every later phase thickens one concern against that same test suite.
 
 Two consequences worth stating plainly:
@@ -50,7 +50,7 @@ Each phase's exit criterion is a passing end-to-end case, not "the code is writt
 ### P1 — Walking skeleton
 
 Monorepo layout (`cmd/ward`, `cmd/ward-server`, `internal/`), a docker-compose stack of
-ward-server + Postgres + MinIO, and a migration tool.
+ward-server + Postgres + SeaweedFS, and a migration tool.
 
 Server: `POST /v1/signup` creates account, device, and a 256-bit machine credential — returned once
 in the response, stored only as an argon2id hash. Bearer middleware on everything else. Upload is

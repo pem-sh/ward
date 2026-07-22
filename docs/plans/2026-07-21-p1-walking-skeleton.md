@@ -6,7 +6,9 @@
 
 **Architecture:** A Go monolith (`ward-server`) over Postgres and an S3-compatible store, plus a Go CLI (`ward`). Uploads never pass through the server: the client asks for a presigned PUT, uploads directly, then calls finalize, at which point the server independently re-reads the object and verifies its size and SHA-256 before committing the row. Authentication is real from the first commit — a 256-bit machine credential, argon2id-hashed server-side, presented as a bearer token.
 
-**Tech Stack:** Go 1.26, Postgres 18, MinIO, `net/http` stdlib routing, `pgx/v5` used natively via `pgxpool`, goose (migrations), aws-sdk-go-v2 (S3), klauspost/compress (zstd), cobra (CLI), `golang.org/x/crypto/argon2`.
+**Tech Stack:** Go 1.26, Postgres 18, SeaweedFS 4.40, `net/http` stdlib routing, `pgx/v5` used natively via `pgxpool`, goose (migrations), aws-sdk-go-v2 (S3), klauspost/compress (zstd), cobra (CLI), `golang.org/x/crypto/argon2`.
+
+**Risk to watch, at Task 2 and Task 6.** The local object store is SeaweedFS because MinIO's community repository was archived read-only on 2026-04-25 and Garage does not implement bucket versioning. SeaweedFS is the remaining self-hostable candidate, but its presigned-URL handling has open bug reports (seaweedfs#6635), and presigned URLs are the exact mechanism P1 is built on. Task 6 is the gate — it exercises presigned PUT and GET directly, before any of the client work depends on them. If it fails there, the fallback is a real Backblaze B2 bucket via `WARD_S3_*` (the `blob` package is backend-agnostic, so this is a config change, not a code change), and the Compose story becomes a beta problem rather than a P1 blocker. Do not discover this at Task 13.
 
 ## Global Constraints
 
@@ -235,7 +237,7 @@ git commit -m "feat: ward-server skeleton with health endpoint"
 ## Task 2: Postgres, migrations, and the store package
 
 **Files:**
-- Create: `docker-compose.yml`, `internal/store/store.go`, `internal/store/migrations/00001_init.sql`, `internal/store/store_test.go`
+- Create: `docker-compose.yml`, `deploy/seaweedfs-s3.json`, `internal/store/store.go`, `internal/store/migrations/00001_init.sql`, `internal/store/store_test.go`
 - Modify: `go.mod` (adds pgx, goose, uuid)
 
 **Interfaces:**
@@ -255,7 +257,7 @@ go get github.com/jackc/pgx/v5 github.com/pressly/goose/v3 github.com/google/uui
 
 - [ ] **Step 2: Write `docker-compose.yml`**
 
-MinIO is included now so Task 6 does not have to revisit this file. `minio-init` is a one-shot that creates the bucket and exits.
+The object store is included now so Task 6 does not have to revisit this file. `s3-init` is a one-shot that creates the bucket and exits.
 
 ```yaml
 services:
@@ -273,31 +275,54 @@ services:
       timeout: 3s
       retries: 15
 
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: wardminio
-      MINIO_ROOT_PASSWORD: wardminiosecret
+  seaweedfs:
+    # Pinned deliberately. Immutability behavior is version-specific on this
+    # backend, and beta's conformance suite pins a version it has verified.
+    image: chrislusf/seaweedfs:4.40
+    command: server -s3 -s3.config=/etc/seaweedfs/s3.json -dir=/data
+    volumes:
+      - ./deploy/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "8333:8333"
+      - "9333:9333"
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "wget", "-qO-", "http://localhost:9333/cluster/healthz"]
       interval: 2s
       timeout: 3s
-      retries: 15
+      retries: 30
 
-  minio-init:
-    image: minio/mc:latest
+  s3-init:
+    image: amazon/aws-cli:latest
     depends_on:
-      minio:
+      seaweedfs:
         condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: wardlocal
+      AWS_SECRET_ACCESS_KEY: wardlocalsecret
+      AWS_DEFAULT_REGION: us-east-1
     entrypoint: >
       /bin/sh -c "
-      mc alias set local http://minio:9000 wardminio wardminiosecret &&
-      mc mb --ignore-existing local/ward-snapshots
+      aws --endpoint-url http://seaweedfs:8333 s3 mb s3://ward-snapshots || true
       "
+```
+
+Create `deploy/seaweedfs-s3.json`. Anonymous access would make presigned URLs meaningless — the whole point is that the signature is the authorization:
+
+```json
+{
+  "identities": [
+    {
+      "name": "ward",
+      "credentials": [
+        {
+          "accessKey": "wardlocal",
+          "secretKey": "wardlocalsecret"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}
 ```
 
 - [ ] **Step 3: Write the migration**
@@ -328,16 +353,22 @@ CREATE TABLE devices (
 -- P1 has no targets table; snapshots hang off devices directly.
 -- P2 introduces targets and migrates source_path onto them.
 CREATE TABLE snapshots (
-    id              UUID PRIMARY KEY,
-    device_id       UUID        NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
-    source_path     TEXT        NOT NULL,
-    object_key      TEXT        NOT NULL,
-    size_bytes      BIGINT,
-    checksum        TEXT,
-    encryption      TEXT        NOT NULL DEFAULT 'sse',
-    state           TEXT        NOT NULL DEFAULT 'pending',
-    immutable_until TIMESTAMPTZ,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                UUID PRIMARY KEY,
+    device_id         UUID        NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+    source_path       TEXT        NOT NULL,
+    object_key        TEXT        NOT NULL,
+    -- Captured from the store at finalize. Empty on unversioned buckets.
+    -- Object Lock protects a specific object VERSION, and a PUT over a locked
+    -- key legitimately creates a new one, so restores resolve by version id
+    -- rather than by key. Storing it now keeps P5 a config change instead of
+    -- a migration plus a rewrite of the restore path.
+    object_version_id TEXT        NOT NULL DEFAULT '',
+    size_bytes        BIGINT,
+    checksum          TEXT,
+    encryption        TEXT        NOT NULL DEFAULT 'sse',
+    state             TEXT        NOT NULL DEFAULT 'pending',
+    immutable_until   TIMESTAMPTZ,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX snapshots_device_created_idx ON snapshots (device_id, created_at DESC);
@@ -423,7 +454,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 - [ ] **Step 5: Bring up the stack and confirm the test fails**
 
 ```bash
-docker compose up -d --wait postgres minio minio-init
+docker compose up -d --wait postgres seaweedfs s3-init
 ```
 
 ```bash
@@ -547,7 +578,7 @@ Expected: PASS.
 - [ ] **Step 8: Commit**
 
 ```bash
-git add docker-compose.yml internal/store go.mod go.sum
+git add docker-compose.yml deploy internal/store go.mod go.sum
 git commit -m "feat: postgres store with goose migrations"
 ```
 
@@ -1724,10 +1755,10 @@ git commit -m "feat: bearer credential authentication and account endpoint"
   - `blob.ChecksumsWhenRequired` / `blob.ChecksumsWhenSupported`
   - `blob.New(ctx context.Context, cfg Config) (*Store, error)`
   - `(*blob.Store).PresignPut(ctx context.Context, key string, ttl time.Duration) (url string, expiresAt time.Time, err error)`
-  - `(*blob.Store).PresignGet(ctx context.Context, key string, ttl time.Duration) (url string, expiresAt time.Time, err error)`
-  - `(*blob.Store).Verify(ctx context.Context, key string) (size int64, sha256hex string, err error)`
+  - `(*blob.Store).PresignGet(ctx context.Context, key, versionID string, ttl time.Duration) (url string, expiresAt time.Time, err error)` — empty `versionID` resolves by key
+  - `(*blob.Store).Verify(ctx context.Context, key string) (size int64, sha256hex, versionID string, err error)`
 
-**Why there are two endpoints.** Inside Docker the server reaches MinIO at `http://minio:9000`, but a presigned URL is signed over its own host, so a URL signed for `minio:9000` is unusable from the host machine where `ward` runs — and rewriting the host afterward invalidates the signature. So `blob` builds two S3 clients over one credential set: `Endpoint` for the server's own reads, `PresignEndpoint` for URLs handed to clients. `PresignEndpoint` defaults to `Endpoint` when unset, which is the correct behavior in production where both are the same public host.
+**Why there are two endpoints.** Inside Docker the server reaches the object store at `http://seaweedfs:8333`, but a presigned URL is signed over its own host, so a URL signed for `seaweedfs:8333` is unusable from the host machine where `ward` runs — and rewriting the host afterward invalidates the signature. So `blob` builds two S3 clients over one credential set: `Endpoint` for the server's own reads, `PresignEndpoint` for URLs handed to clients. `PresignEndpoint` defaults to `Endpoint` when unset, which is the correct behavior in production where both are the same public host.
 
 - [ ] **Step 1: Add dependencies**
 
@@ -1766,8 +1797,8 @@ func testBlobStore(t *testing.T) *Store {
 		Endpoint:        endpoint,
 		Region:          "us-east-1",
 		Bucket:          "ward-snapshots",
-		AccessKeyID:     "wardminio",
-		SecretAccessKey: "wardminiosecret",
+		AccessKeyID:     "wardlocal",
+		SecretAccessKey: "wardlocalsecret",
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1804,7 +1835,7 @@ func TestPresignRoundTrip(t *testing.T) {
 		t.Fatalf("PUT status = %d, want 200", putResp.StatusCode)
 	}
 
-	size, sum, err := s.Verify(ctx, key)
+	size, sum, _, err := s.Verify(ctx, key)
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -1815,7 +1846,7 @@ func TestPresignRoundTrip(t *testing.T) {
 		t.Fatalf("checksum = %q, want %q", sum, hex.EncodeToString(want[:]))
 	}
 
-	getURL, _, err := s.PresignGet(ctx, key, 5*time.Minute)
+	getURL, _, err := s.PresignGet(ctx, key, "", 5*time.Minute)
 	if err != nil {
 		t.Fatalf("PresignGet: %v", err)
 	}
@@ -1836,12 +1867,12 @@ func TestPresignRoundTrip(t *testing.T) {
 func TestVerifyMissingObjectFails(t *testing.T) {
 	s := testBlobStore(t)
 
-	if _, _, err := s.Verify(context.Background(), "test/definitely-not-here.bin"); err == nil {
+	if _, _, _, err := s.Verify(context.Background(), "test/definitely-not-here.bin"); err == nil {
 		t.Fatal("Verify on a missing key returned nil error, want a failure")
 	}
 }
 
-// These three are pure and run without MinIO. The default matters: the SDK's
+// These three are pure and need no object store. The default matters: the SDK's
 // own default breaks several S3-compatible stores, so a regression here would
 // silently narrow which backends ward works against.
 func TestResolveChecksumsDefaultsToWhenRequired(t *testing.T) {
@@ -1882,7 +1913,7 @@ Add `"github.com/aws/aws-sdk-go-v2/aws"` to the test file's imports.
 - [ ] **Step 3: Run it and confirm it fails**
 
 ```bash
-WARD_TEST_S3_ENDPOINT=http://localhost:9000 go test ./internal/blob/ -v
+WARD_TEST_S3_ENDPOINT=http://localhost:8333 go test ./internal/blob/ -v
 ```
 
 Expected: FAIL — `undefined: New`.
@@ -1926,7 +1957,7 @@ type Config struct {
 	Endpoint string
 	// PresignEndpoint is the host baked into presigned URLs handed to
 	// clients. Defaults to Endpoint; they differ only in local Docker,
-	// where the server says "minio:9000" and the CLI says "localhost:9000".
+	// where the server says "seaweedfs:8333" and the CLI says "localhost:8333".
 	PresignEndpoint string
 	Region          string
 	Bucket          string
@@ -1999,8 +2030,8 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 			if endpoint != "" {
 				o.BaseEndpoint = aws.String(endpoint)
 			}
-			// MinIO serves path-style addressing; virtual-host style would
-			// require wildcard DNS for every bucket name.
+			// Most S3-compatible stores serve path-style addressing;
+			// virtual-host style needs wildcard DNS per bucket name.
 			o.UsePathStyle = true
 			o.RequestChecksumCalculation = requestChecksums
 			o.ResponseChecksumValidation = responseChecksums
@@ -2027,47 +2058,63 @@ func (s *Store) PresignPut(ctx context.Context, key string, ttl time.Duration) (
 }
 
 // PresignGet returns a URL the client can GET an object from directly.
-func (s *Store) PresignGet(ctx context.Context, key string, ttl time.Duration) (string, time.Time, error) {
-	req, err := s.presign.PresignGetObject(ctx, &s3.GetObjectInput{
+// An empty versionID resolves by key (unversioned bucket).
+func (s *Store) PresignGet(ctx context.Context, key, versionID string, ttl time.Duration) (string, time.Time, error) {
+	in := &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
-	}, s3.WithPresignExpires(ttl))
+	}
+	// An empty version id means the bucket is unversioned; asking for a
+	// version there is an error, so only bind it when we actually have one.
+	if versionID != "" {
+		in.VersionId = aws.String(versionID)
+	}
+	req, err := s.presign.PresignGetObject(ctx, in, s3.WithPresignExpires(ttl))
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("blob: presign get %s: %w", key, err)
 	}
 	return req.URL, time.Now().Add(ttl), nil
 }
 
-// Verify re-reads a stored object and reports its true size and SHA-256.
+// Verify re-reads a stored object and reports its true size, SHA-256, and
+// version id.
 //
 // The upload bypassed ward-server entirely, so this is the only moment at
 // which the server observes the bytes it is about to take responsibility for.
 // It streams the whole object, which is acceptable while P1 targets are small
 // single files; P7 replaces it with S3 native checksums so the bytes never
 // transit the server at all.
-func (s *Store) Verify(ctx context.Context, key string) (int64, string, error) {
+func (s *Store) Verify(ctx context.Context, key string) (int64, string, string, error) {
 	out, err := s.ops.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return 0, "", fmt.Errorf("blob: get %s: %w", key, err)
+		return 0, "", "", fmt.Errorf("blob: get %s: %w", key, err)
 	}
 	defer func() { _ = out.Body.Close() }()
 
 	hasher := sha256.New()
 	size, err := io.Copy(hasher, out.Body)
 	if err != nil {
-		return 0, "", fmt.Errorf("blob: read %s: %w", key, err)
+		return 0, "", "", fmt.Errorf("blob: read %s: %w", key, err)
 	}
-	return size, hex.EncodeToString(hasher.Sum(nil)), nil
+
+	// Empty on an unversioned bucket, which is the P1 case. Recorded anyway:
+	// P5 turns versioning and Object Lock on, and restores must already be
+	// resolving by version id when that happens.
+	var versionID string
+	if out.VersionId != nil {
+		versionID = *out.VersionId
+	}
+	return size, hex.EncodeToString(hasher.Sum(nil)), versionID, nil
 }
 ```
 
 - [ ] **Step 5: Run the tests and confirm they pass**
 
 ```bash
-WARD_TEST_S3_ENDPOINT=http://localhost:9000 go test ./internal/blob/ -v
+WARD_TEST_S3_ENDPOINT=http://localhost:8333 go test ./internal/blob/ -v
 ```
 
 Expected: PASS, 5 tests. The three `resolveChecksums` cases also pass with `WARD_TEST_S3_ENDPOINT` unset — only the two round-trip tests skip.
@@ -2090,10 +2137,10 @@ git commit -m "feat: s3 presigning and server-side object verification"
 **Interfaces:**
 - Consumes: `blob.Store`, `store.Device`, `deviceFromContext`, `store.queryOne` / `store.queryAll` from Task 4.
 - Produces:
-  - `type store.Snapshot struct { ID, DeviceID, SourcePath, ObjectKey, Checksum, Encryption, State string; SizeBytes int64; ImmutableUntil *time.Time; CreatedAt time.Time }` — every field carrying a `db` tag
+  - `type store.Snapshot struct { ID, DeviceID, SourcePath, ObjectKey, ObjectVersionID, Checksum, Encryption, State string; SizeBytes int64; ImmutableUntil *time.Time; CreatedAt time.Time }` — every field carrying a `db` tag
   - `(*store.Store).CreateSnapshot(ctx context.Context, deviceID, sourcePath, objectKey string) (Snapshot, error)`
   - `(*store.Store).SetSnapshotObjectKey(ctx context.Context, id, deviceID, objectKey string) (Snapshot, error)`
-  - `(*store.Store).CommitSnapshot(ctx context.Context, id, deviceID string, sizeBytes int64, checksum string, immutableUntil time.Time) (Snapshot, error)`
+  - `(*store.Store).CommitSnapshot(ctx context.Context, id, deviceID string, sizeBytes int64, checksum, objectVersionID string, immutableUntil time.Time) (Snapshot, error)`
   - `(*store.Store).SnapshotByID(ctx context.Context, id, deviceID string) (Snapshot, error)`
   - `(*store.Store).ListSnapshots(ctx context.Context, deviceID string) ([]Snapshot, error)`
   - `server.New(st *store.Store, blobs *blob.Store) *Server`
@@ -2137,7 +2184,7 @@ func TestCreateAndCommitSnapshot(t *testing.T) {
 	}
 
 	until := time.Now().Add(7 * 24 * time.Hour)
-	committed, err := s.CommitSnapshot(ctx, snap.ID, dev.ID, 1234, "abc123", until)
+	committed, err := s.CommitSnapshot(ctx, snap.ID, dev.ID, 1234, "abc123", "v1", until)
 	if err != nil {
 		t.Fatalf("CommitSnapshot: %v", err)
 	}
@@ -2146,6 +2193,10 @@ func TestCreateAndCommitSnapshot(t *testing.T) {
 	}
 	if committed.SizeBytes != 1234 {
 		t.Fatalf("SizeBytes = %d, want 1234", committed.SizeBytes)
+	}
+	// Restores resolve by version id, so it has to survive the round trip.
+	if committed.ObjectVersionID != "v1" {
+		t.Fatalf("ObjectVersionID = %q, want %q", committed.ObjectVersionID, "v1")
 	}
 	if committed.ImmutableUntil == nil {
 		t.Fatal("ImmutableUntil is nil, want a timestamp")
@@ -2167,7 +2218,7 @@ func TestSnapshotQueriesAreScopedToDevice(t *testing.T) {
 	if _, err := s.SnapshotByID(ctx, snap.ID, theirs.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("SnapshotByID across devices err = %v, want ErrNotFound", err)
 	}
-	if _, err := s.CommitSnapshot(ctx, snap.ID, theirs.ID, 1, "x", time.Now()); !errors.Is(err, ErrNotFound) {
+	if _, err := s.CommitSnapshot(ctx, snap.ID, theirs.ID, 1, "x", "v1", time.Now()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("CommitSnapshot across devices err = %v, want ErrNotFound", err)
 	}
 }
@@ -2184,7 +2235,7 @@ func TestListSnapshotsOrdersNewestFirstAndHidesPending(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateSnapshot %s: %v", path, err)
 		}
-		if _, err := s.CommitSnapshot(ctx, snap.ID, dev.ID, 10, "sum", until); err != nil {
+		if _, err := s.CommitSnapshot(ctx, snap.ID, dev.ID, 10, "sum", "v1", until); err != nil {
 			t.Fatalf("CommitSnapshot %s: %v", path, err)
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -2228,6 +2279,7 @@ RETURNING
     device_id,
     source_path,
     object_key,
+    object_version_id,
     coalesce(size_bytes, 0) AS size_bytes,
     coalesce(checksum, '')  AS checksum,
     encryption,
@@ -2248,6 +2300,7 @@ RETURNING
     device_id,
     source_path,
     object_key,
+    object_version_id,
     coalesce(size_bytes, 0) AS size_bytes,
     coalesce(checksum, '')  AS checksum,
     encryption,
@@ -2260,10 +2313,11 @@ Create `internal/store/queries/commit_snapshot.sql`. The `state = 'pending'` gua
 
 ```sql
 UPDATE snapshots
-SET size_bytes      = @size_bytes,
-    checksum        = @checksum,
-    immutable_until = @immutable_until,
-    state           = 'committed'
+SET size_bytes        = @size_bytes,
+    checksum          = @checksum,
+    object_version_id = @object_version_id,
+    immutable_until   = @immutable_until,
+    state             = 'committed'
 WHERE id = @id
   AND device_id = @device_id
   AND state = 'pending'
@@ -2272,6 +2326,7 @@ RETURNING
     device_id,
     source_path,
     object_key,
+    object_version_id,
     coalesce(size_bytes, 0) AS size_bytes,
     coalesce(checksum, '')  AS checksum,
     encryption,
@@ -2288,6 +2343,7 @@ SELECT
     device_id,
     source_path,
     object_key,
+    object_version_id,
     coalesce(size_bytes, 0) AS size_bytes,
     coalesce(checksum, '')  AS checksum,
     encryption,
@@ -2307,6 +2363,7 @@ SELECT
     device_id,
     source_path,
     object_key,
+    object_version_id,
     coalesce(size_bytes, 0) AS size_bytes,
     coalesce(checksum, '')  AS checksum,
     encryption,
@@ -2357,7 +2414,8 @@ type Snapshot struct {
 	ID             string     `db:"id"`
 	DeviceID       string     `db:"device_id"`
 	SourcePath     string     `db:"source_path"`
-	ObjectKey      string     `db:"object_key"`
+	ObjectKey       string    `db:"object_key"`
+	ObjectVersionID string    `db:"object_version_id"`
 	SizeBytes      int64      `db:"size_bytes"`
 	Checksum       string     `db:"checksum"`
 	Encryption     string     `db:"encryption"`
@@ -2399,13 +2457,14 @@ func (s *Store) SetSnapshotObjectKey(ctx context.Context, id, deviceID, objectKe
 
 // CommitSnapshot marks a pending snapshot committed with its verified size
 // and checksum.
-func (s *Store) CommitSnapshot(ctx context.Context, id, deviceID string, sizeBytes int64, checksum string, immutableUntil time.Time) (Snapshot, error) {
+func (s *Store) CommitSnapshot(ctx context.Context, id, deviceID string, sizeBytes int64, checksum, objectVersionID string, immutableUntil time.Time) (Snapshot, error) {
 	snap, err := queryOne[Snapshot](ctx, s.pool, commitSnapshotSQL, pgx.NamedArgs{
-		"id":              id,
-		"device_id":       deviceID,
-		"size_bytes":      sizeBytes,
-		"checksum":        checksum,
-		"immutable_until": immutableUntil,
+		"id":                id,
+		"device_id":         deviceID,
+		"size_bytes":        sizeBytes,
+		"checksum":          checksum,
+		"object_version_id": objectVersionID,
+		"immutable_until":   immutableUntil,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Snapshot{}, ErrNotFound
@@ -2582,7 +2641,7 @@ func (s *Server) handleFinalizeSnapshot(w http.ResponseWriter, r *http.Request) 
 
 	// Independent verification: re-read what was actually stored rather than
 	// trusting the numbers the client just reported.
-	size, checksum, err := s.blobs.Verify(r.Context(), snap.ObjectKey)
+	size, checksum, versionID, err := s.blobs.Verify(r.Context(), snap.ObjectKey)
 	if err != nil {
 		slog.Error("verify object", "error", err, "snapshot_id", id)
 		writeError(w, http.StatusBadRequest, "UPLOAD_NOT_FOUND", "the uploaded object could not be read")
@@ -2597,7 +2656,7 @@ func (s *Server) handleFinalizeSnapshot(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	committed, err := s.store.CommitSnapshot(r.Context(), id, dev.ID, size, checksum, time.Now().Add(immutabilityFloor))
+	committed, err := s.store.CommitSnapshot(r.Context(), id, dev.ID, size, checksum, versionID, time.Now().Add(immutabilityFloor))
 	if err != nil {
 		s.writeSnapshotLookupError(w, err, "commit snapshot")
 		return
@@ -2636,7 +2695,7 @@ func (s *Server) handleDownloadSnapshot(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	url, expiresAt, err := s.blobs.PresignGet(r.Context(), snap.ObjectKey, downloadURLTTL)
+	url, expiresAt, err := s.blobs.PresignGet(r.Context(), snap.ObjectKey, snap.ObjectVersionID, downloadURLTTL)
 	if err != nil {
 		slog.Error("presign download", "error", err)
 		writeError(w, http.StatusInternalServerError, "INTERNAL", "could not create a download url")
@@ -2715,7 +2774,7 @@ and change the handler to `server.New(st, blobs).Routes()`. Add `"github.com/pem
 - [ ] **Step 9: Run the full test suite**
 
 ```bash
-WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable' WARD_TEST_S3_ENDPOINT=http://localhost:9000 go test ./... -v
+WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable' WARD_TEST_S3_ENDPOINT=http://localhost:8333 go test ./... -v
 ```
 
 Expected: PASS.
@@ -3474,10 +3533,10 @@ func newRestoreCommand() *cobra.Command {
 - [ ] **Step 9: Verify signup works against the live server**
 
 ```bash
-docker compose up -d --wait postgres minio minio-init
+docker compose up -d --wait postgres seaweedfs s3-init
 WARD_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable' \
-  WARD_S3_ENDPOINT=http://localhost:9000 WARD_S3_BUCKET=ward-snapshots \
-  WARD_S3_ACCESS_KEY_ID=wardminio WARD_S3_SECRET_ACCESS_KEY=wardminiosecret \
+  WARD_S3_ENDPOINT=http://localhost:8333 WARD_S3_BUCKET=ward-snapshots \
+  WARD_S3_ACCESS_KEY_ID=wardlocal WARD_S3_SECRET_ACCESS_KEY=wardlocalsecret \
   go run ./cmd/ward-server &
 sleep 2
 WARD_CONFIG_DIR=/tmp/ward-manual go run ./cmd/ward signup --email you@example.com
@@ -4521,7 +4580,7 @@ ENTRYPOINT ["ward-server"]
 
 - [ ] **Step 2: Add ward-server to `docker-compose.yml`**
 
-Append to the `services` block. `WARD_S3_PRESIGN_ENDPOINT` is the whole reason `blob` takes two endpoints: the server reaches MinIO at `minio:9000`, but presigned URLs must be signed for `localhost:9000` because the `ward` CLI runs on the host.
+Append to the `services` block. `WARD_S3_PRESIGN_ENDPOINT` is the whole reason `blob` takes two endpoints: the server reaches the store at `seaweedfs:8333`, but presigned URLs must be signed for `localhost:8333` because the `ward` CLI runs on the host.
 
 ```yaml
   ward-server:
@@ -4529,19 +4588,19 @@ Append to the `services` block. `WARD_S3_PRESIGN_ENDPOINT` is the whole reason `
     depends_on:
       postgres:
         condition: service_healthy
-      minio:
+      seaweedfs:
         condition: service_healthy
-      minio-init:
+      s3-init:
         condition: service_completed_successfully
     environment:
       WARD_LISTEN_ADDR: ":8080"
       WARD_DATABASE_URL: "postgres://ward:ward@postgres:5432/ward?sslmode=disable"
-      WARD_S3_ENDPOINT: "http://minio:9000"
-      WARD_S3_PRESIGN_ENDPOINT: "http://localhost:9000"
+      WARD_S3_ENDPOINT: "http://seaweedfs:8333"
+      WARD_S3_PRESIGN_ENDPOINT: "http://localhost:8333"
       WARD_S3_REGION: "us-east-1"
       WARD_S3_BUCKET: "ward-snapshots"
-      WARD_S3_ACCESS_KEY_ID: "wardminio"
-      WARD_S3_SECRET_ACCESS_KEY: "wardminiosecret"
+      WARD_S3_ACCESS_KEY_ID: "wardlocal"
+      WARD_S3_SECRET_ACCESS_KEY: "wardlocalsecret"
     ports:
       - "8080:8080"
     healthcheck:
@@ -4557,7 +4616,7 @@ Recipe lines must be indented with real tabs.
 
 ```make
 DB_URL ?= postgres://ward:ward@localhost:5432/ward?sslmode=disable
-S3_URL ?= http://localhost:9000
+S3_URL ?= http://localhost:8333
 
 .PHONY: up down build test e2e
 
@@ -4724,7 +4783,7 @@ for what is deliberately missing and what comes next.
 ## Local development
 
 ```bash
-make up      # postgres + minio + ward-server
+make up      # postgres + seaweedfs + ward-server
 make test    # unit and integration tests
 make e2e     # the full signup -> backup -> restore round trip
 make down    # tear down, including volumes
@@ -4741,8 +4800,11 @@ go run ./cmd/ward restore --out ./restored
 
 ## Object storage compatibility
 
-ward works against any S3-compatible store. One setting matters if you are
-bringing your own:
+ward works against any S3-compatible store. Local development uses SeaweedFS,
+pinned; the hosted service runs on Backblaze B2. **MinIO is not supported** —
+its community repository was archived read-only in April 2026.
+
+Two things matter if you are bringing your own store:
 
 `WARD_S3_CHECKSUMS` defaults to `when_required`. Since v1.74.1 the AWS SDK
 attaches a CRC32 to every upload and validates one on every download, which
@@ -4750,6 +4812,12 @@ some S3-compatible stores reject or mishandle. ward turns that off by default
 and verifies every object with its own SHA-256 instead — at finalize on the
 server, and again at restore on the client. If your backend handles the SDK
 checksums correctly and you want them as well, set `when_supported`.
+
+**Immutability is app-layer only at this stage.** ward records the object
+version id of every snapshot and restores by it, which is the groundwork for
+S3 Object Lock, but no storage-layer immutability is enforced yet and no
+backend has been verified for it. Do not read the current behavior as a
+durability guarantee against a compromised server.
 ````
 
 - [ ] **Step 7: Commit**
