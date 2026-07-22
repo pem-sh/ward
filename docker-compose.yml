@@ -17,16 +17,27 @@ services:
     # Pinned deliberately. Immutability behavior is version-specific on this
     # backend, and beta's conformance suite pins a version it has verified.
     image: chrislusf/seaweedfs:4.40
-    command: server -s3 -s3.config=/etc/seaweedfs/s3.json -dir=/data
+    # -volume.max is pinned rather than left at the 0 (auto) default. Auto sizes
+    # the cluster's volume budget as free_disk / volumeSizeLimitMB, which on a
+    # full-ish Docker VM lands around 7. SeaweedFS grows volumes in batches of 7
+    # per collection and every S3 bucket is its own collection, so the filer's
+    # own first write to /topics/.system/log claims the whole budget and every
+    # later PUT to ward-snapshots fails with a bare 500. Volumes are created
+    # lazily, so a high cap costs nothing until it is used.
+    command: server -s3 -s3.config=/etc/seaweedfs/s3.json -dir=/data -volume.max=64
     volumes:
       - ./deploy/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
     ports:
       - "8333:8333"
       - "9333:9333"
     healthcheck:
-      # 127.0.0.1, not localhost: the master binds IPv4-only, but /etc/hosts
-      # maps localhost to ::1 first and busybox wget won't fall back to IPv4.
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9333/cluster/healthz"]
+      # Probe the S3 gateway, not the master: `server` brings up master, volume,
+      # filer, then S3, so 9333 answers well before 8333 is listening. Waiting on
+      # the master let s3-init and the first presigned PUT race a closed port.
+      # /status rather than /: an unauthenticated GET / is a 403, which fails wget.
+      # 127.0.0.1, not localhost: the ports bind IPv4-only, but /etc/hosts maps
+      # localhost to ::1 first and busybox wget won't fall back to IPv4.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8333/status"]
       interval: 2s
       timeout: 3s
       retries: 30
