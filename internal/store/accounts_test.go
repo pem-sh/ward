@@ -57,3 +57,33 @@ func TestCreateAccountWithDeviceRejectsDuplicateTokenID(t *testing.T) {
 		t.Fatal("second insert with a duplicate token_id succeeded, want an error")
 	}
 }
+
+func TestDeviceByTokenID(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+
+	_, dev, err := s.CreateAccountWithDevice(ctx, "a@example.com", "laptop", "0123456789abcdef", "$argon2id$fake", "signup")
+	if err != nil {
+		t.Fatalf("CreateAccountWithDevice: %v", err)
+	}
+
+	got, err := s.DeviceByTokenID(ctx, "0123456789abcdef")
+	if err != nil {
+		t.Fatalf("DeviceByTokenID: %v", err)
+	}
+	if got.ID != dev.ID {
+		t.Fatalf("id = %q, want %q", got.ID, dev.ID)
+	}
+	if got.CredentialHash != "$argon2id$fake" {
+		t.Fatalf("CredentialHash = %q, want %q", got.CredentialHash, "$argon2id$fake")
+	}
+}
+
+func TestDeviceByTokenIDMissingReturnsErrNotFound(t *testing.T) {
+	s := testStore(t)
+
+	_, err := s.DeviceByTokenID(context.Background(), "nosuchtoken")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+}

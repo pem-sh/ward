@@ -20,6 +20,12 @@ var insertDeviceSQL string
 //go:embed queries/select_account_by_id.sql
 var selectAccountByIDSQL string
 
+//go:embed queries/select_device_by_token_id.sql
+var selectDeviceByTokenIDSQL string
+
+//go:embed queries/touch_device.sql
+var touchDeviceSQL string
+
 // Account is a ward billing and ownership boundary.
 type Account struct {
 	ID              string    `db:"id"`
@@ -86,4 +92,24 @@ func (s *Store) AccountByID(ctx context.Context, id string) (Account, error) {
 		return Account{}, fmt.Errorf("store: select account: %w", err)
 	}
 	return acct, nil
+}
+
+// DeviceByTokenID resolves the plaintext lookup half of a credential.
+func (s *Store) DeviceByTokenID(ctx context.Context, tokenID string) (Device, error) {
+	dev, err := queryOne[Device](ctx, s.pool, selectDeviceByTokenIDSQL, pgx.NamedArgs{"token_id": tokenID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Device{}, ErrNotFound
+	}
+	if err != nil {
+		return Device{}, fmt.Errorf("store: select device: %w", err)
+	}
+	return dev, nil
+}
+
+// TouchDevice records that a device just authenticated.
+func (s *Store) TouchDevice(ctx context.Context, deviceID string) error {
+	if _, err := s.pool.Exec(ctx, touchDeviceSQL, pgx.NamedArgs{"id": deviceID}); err != nil {
+		return fmt.Errorf("store: touch device: %w", err)
+	}
+	return nil
 }
