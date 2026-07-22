@@ -1,0 +1,197 @@
+# ward — Alpha Roadmap
+
+**Status:** approved 2026-07-21
+**Source design:** [DESIGN.md](../../DESIGN.md)
+
+## 1. What alpha means
+
+Alpha is **"it works for me."** Not a beta, not a launch. The bar is that Ethan can run
+`ward signup`, `ward watch` a real file on a real machine, walk away, and get that file back
+weeks later — against a locally hosted stack.
+
+Everything in DESIGN.md §2 that does not serve that sentence is beta. That includes several
+things DESIGN.md files under "must have": the `ward login` device flow, the web UI, S3 Object
+Lock, and the shipped `SKILL.md`. They are must-haves for a product people pay for. They are not
+must-haves for proving the thing works. §4 of this document is the full ledger.
+
+## 2. Approach: walking skeleton, not layers
+
+The obvious decomposition is horizontal — build the server, then server auth, then the client,
+then client auth, then the backup logic, then restore. It was the starting sketch and it was
+rejected for one reason: it defers the riskiest seam in the system to the end.
+
+That seam is client → server → object store: presigned URLs, multipart uploads, checksum
+verification at finalize, and the round trip back out. Everything before it can be tested against
+mocks and appear healthy. If the seam is wrong, it is wrong in phase 6 of 8, after five phases of
+code have been shaped around the assumption that it works.
+
+So P1 delivers a vertical slice instead: ugly, featureless, and real end to end. `ward signup` →
+credential issued → `ward backup ./foo.txt` → bytes in MinIO → `ward restore` → bytes back, with
+an E2E test that proves it. Every later phase thickens one concern against that same test suite.
+
+Two consequences worth stating plainly:
+
+**P1 is larger than a layer-first phase 1.** It spans both binaries, Postgres, and object storage.
+That is the cost of buying down integration risk early, and it is accepted.
+
+**P1 code gets revised later.** P1 tars the whole target and uploads it every time. P2 bolts change
+detection onto that. P3 teaches it that SQLite files need different handling. This is intended —
+the skeleton exists to be correct about *shape*, not about behavior.
+
+The one thing that is **not** stubbed is authentication. Skeletons that fake auth are miserable to
+retrofit, and real credential issuance is a few hundred lines rather than a phase. P1 issues a
+genuine 256-bit credential, stores an argon2id hash, and verifies a bearer token on every request.
+What gets deferred is device flow, rotation, and revocation — not authentication itself.
+
+## 3. Phases
+
+Each phase's exit criterion is a passing end-to-end case, not "the code is written."
+
+### P1 — Walking skeleton
+
+Monorepo layout (`cmd/ward`, `cmd/ward-server`, `internal/`), a docker-compose stack of
+ward-server + Postgres + MinIO, and a migration tool.
+
+Server: `POST /v1/signup` creates account, device, and a 256-bit machine credential — returned once
+in the response, stored only as an argon2id hash. Bearer middleware on everything else. Upload is
+begin → presigned PUT → finalize-with-checksum, where the server independently verifies size and
+checksum against the object before committing the row. Download is a presigned GET.
+
+Client: `ward signup --email`, credential written to `~/.config/ward/credentials` at 0600 with
+`WARD_API_KEY` taking precedence, `ward backup <file>` (single file, whole-archive, every time),
+`ward restore`.
+
+**Exit:** an E2E test boots the compose stack, runs signup → backup → restore, and byte-diffs the
+round trip.
+
+### P2 — Targets and change detection
+
+The `targets` table, with devices owning targets — the same path on two machines is two targets.
+`ward watch <path> [--keep N]` and `ward unwatch`. Local client state in `~/.local/state/ward/state.db`
+holding a manifest of `(rel path, size, mtime, xxHash64)` per target. Directory walking into
+`.tar.zst`. Upload is skipped entirely when the manifest is unchanged. `ward status`, `ward list`,
+`ward backup --all`, and restore addressed by target plus snapshot. The soft size guardrail (warn
+above a configurable threshold, default 5 GB) lands here.
+
+**Exit:** watch a directory, back up twice with no changes, assert the second run uploads nothing;
+touch one file, assert the third run uploads.
+
+### P3 — SQLite handler
+
+Detection by header magic rather than file extension. `VACUUM INTO` a temp file for online-backup
+semantics, archive that, delete the temp. Retry with backoff when an exclusive writer holds the
+file, surfacing a warning through `ward status` when it ultimately fails. Handler dispatch sits
+behind an interface so a Postgres dump handler slots in later without touching the backup loop.
+
+**Exit:** hammer a live SQLite database with concurrent writes for the duration of a backup; the
+restored copy passes `PRAGMA integrity_check`.
+
+### P4 — Scheduling
+
+`ward watch` writes a launchd LaunchAgent at `~/Library/LaunchAgents/com.ward.backup.plist` running
+`ward backup --all --quiet`, and idempotently re-verifies and repairs that entry on every
+invocation. One scheduler entry total, default 24h. `ward doctor [--fix]` checks the scheduler
+entry, server connectivity, and credential validity.
+
+All macOS-specific code is confined to a single scheduler package behind an interface, so Linux and
+Windows are an implementation of that interface in beta rather than an excavation.
+
+**Exit:** a scheduled run fires and produces a snapshot with no human in the loop; `ward doctor`
+detects a deliberately corrupted plist and `--fix` repairs it.
+
+### P5 — Retention and immutability (app layer)
+
+`immutable_until` is set at creation to `created_at + max(keep-window, 7 days)`. No API path
+mutates or deletes a snapshot before that timestamp, and machine credentials structurally cannot
+delete anything at any time. A Postgres-backed background job (river) prunes snapshots past keep-N
+once their immutability has lapsed. `DELETE /v1/targets/{id}` unwatches a target without touching
+its snapshots, which continue to age out under retention.
+
+**Exit:** a delete attempt with a valid machine credential returns 403; after pruning, exactly N
+snapshots remain and the oldest surviving one is newer than every pruned one.
+
+### P6 — Billing (Stripe test mode)
+
+Plans and `storage_cap_bytes` on the account, a `usage_daily` rollup job, and the unbilled-signup
+grace window (7 days, 1 GB soft cap). Signup returns a Stripe payment link, both human-readable and
+in `--json`. `ward billing status|setup` and `ward upgrade`. Stripe webhooks sync plan changes back
+into the account. Quota enforcement refuses new snapshots at cap with a structured error while
+leaving existing backups untouched.
+
+**Exit:** an account crosses its cap and the next backup fails with a structured, actionable error;
+a test-mode payment link attaches billing and lifts the cap.
+
+### P7 — Agent surface and dogfood
+
+`--json` is added per command as those commands are built in P1–P6; P7 is where those schemas get
+stabilized and versioned rather than invented. Adds the structured error envelope
+(`{"error": {"code", "hint", "retryable"}}`), exit codes (0 ok, 1 partial, 2 config, 3 auth,
+4 quota), `ward devices list|revoke`, and resumable multipart upload with backoff.
+
+Then the actual point of alpha: run ward against real targets on a real machine for a couple of
+weeks and fix what breaks. Failures found here outrank the remaining feature list.
+
+**Exit:** two weeks of unattended scheduled backups on a real machine, followed by a successful
+restore of a target backed up on day one.
+
+## 4. Deliberately deferred to beta
+
+This section is the point of the document. These are known gaps, chosen rather than overlooked.
+
+**Auth.** No `ward login` device flow. No credential rotation. No OS keychain — credentials live in
+a 0600 file only. No email is actually sent; the confirmation and recovery email is logged to
+stdout. Consequence: an account's email is unverified, and a lost credential means a dead account.
+
+**Immutability.** Application layer only. No S3 Object Lock, which means the design's central
+promise is half-delivered in alpha: a stolen credential cannot destroy backups, but a compromised
+*server* still can. This is the most significant gap in the list and the first to close in beta.
+
+**Platforms.** macOS only. Linux and Windows are unbuilt and untested, though P4 keeps the
+platform-specific surface to one package.
+
+**Storage.** Every snapshot is a complete archive. No incremental, no chunking, no dedup, no
+content-addressing — consistent with DESIGN.md §2's non-goals, and restated here because it is the
+thing most likely to be mistaken for an oversight.
+
+**Encryption.** TLS in transit and SSE at rest. No E2E encryption. The `snapshots.encryption` column
+exists from P1 so that adding `e2e-age` later is additive rather than a migration.
+
+**Stripe Projects.** No `/v1/provision/*` endpoints. Instead, provisioning lives behind an internal
+service boundary — `ProvisionAccount`, `IssueCredential`, `SetTier` — of which the signup handler is
+merely one caller. The Agentic Provisioning Protocol endpoint becomes an adapter over that boundary
+in beta rather than a rewrite of it. This is the one place where alpha spends design effort on a
+beta concern, and it is worth it because retrofitting a provisioning seam is expensive.
+
+**Web.** No UI of any kind.
+
+**Agent-facing docs.** No shipped `SKILL.md`, no docs site, no `llms.txt`. P7 delivers the
+machine-readable *interface* — stable `--json` schemas, error codes, exit codes — which is what a
+skill would document. Writing the skill before that interface settles would mean writing it twice.
+
+**Notifications.** No stale-backup email alerts, no webhooks. A silently broken backup is visible
+only through `ward status` in alpha.
+
+**Ops.** Local compose only. No deployment, no staging environment, no multi-tenant tooling. The
+hosted service does not exist yet.
+
+## 5. Testing
+
+One E2E suite, grown across phases. Each phase adds cases to it; no phase gets a throwaway harness.
+It runs against the compose stack, so the question "does the presigned-URL flow actually work" is
+answered continuously rather than once.
+
+Beneath it, the logic that matters lives in tested pure functions rather than in HTTP handlers or
+CLI commands: manifest diffing and change detection, retention selection, handler dispatch, quota
+and grace-window arithmetic, credential hashing and verification. Server handlers and CLI commands
+stay thin — parse, call, format.
+
+## 6. Sequencing notes
+
+P2 through P5 are independent enough to reorder if something turns out harder than expected. P1
+must come first because everything tests against it, and P6 must come after P5 because quota
+enforcement needs retention to define what storage a plan is actually holding.
+
+Auth beyond P1's machine credential — email verification, device flow, account recovery, a human
+web session — was considered as a phase before P6 and deferred. Billing in alpha attaches to a
+single known account, so an unverified email is a survivable gap. It stops being survivable the
+moment a second person signs up, which makes it a beta blocker.
