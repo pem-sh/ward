@@ -6,11 +6,16 @@
 
 **Architecture:** A Go monolith (`ward-server`) over Postgres and an S3-compatible store, plus a Go CLI (`ward`). Uploads never pass through the server: the client asks for a presigned PUT, uploads directly, then calls finalize, at which point the server independently re-reads the object and verifies its size and SHA-256 before committing the row. Authentication is real from the first commit — a 256-bit machine credential, argon2id-hashed server-side, presented as a bearer token.
 
-**Tech Stack:** Go 1.26, Postgres 16, MinIO, `net/http` stdlib routing, `database/sql` with the pgx stdlib driver, goose (migrations), aws-sdk-go-v2 (S3), klauspost/compress (zstd), cobra (CLI), `golang.org/x/crypto/argon2`.
+**Tech Stack:** Go 1.26, Postgres 16, MinIO, `net/http` stdlib routing, `pgx/v5` used natively via `pgxpool`, goose (migrations), aws-sdk-go-v2 (S3), klauspost/compress (zstd), cobra (CLI), `golang.org/x/crypto/argon2`.
 
 ## Global Constraints
 
 - Module path is `github.com/pem-sh/ward`. All imports use it.
+- **Database access is pgx-native.** Queries go through `*pgxpool.Pool`, not `database/sql`. Postgres is the only database ward will ever target, so the `database/sql` abstraction buys nothing and costs real Postgres type handling — jsonb, arrays, and `SendBatch` all matter by P2, when `manifest_jsonb` arrives.
+- **`database/sql` appears exactly once**, in `store.Migrate`. goose is driver-agnostic by design and takes a `*sql.DB`, with no pgxpool path. So migrations open a throwaway `*sql.DB` through the pgx stdlib adapter, run, and close it. If you find `database/sql` anywhere else, it is a mistake.
+- **Every query lives in its own file** under `internal/store/queries/`, embedded into a string constant with a single-file `//go:embed`. A missing file is then a compile error rather than a runtime one.
+- **Queries use named parameters** — `@account_id` in the SQL, `pgx.NamedArgs{"account_id": id}` at the call site. Positional `$1` placeholders drift silently when a query gains a column; named ones do not.
+- **Rows are scanned with `pgx.RowToStructByName`.** It matches column names to field names without stripping underscores, so every scanned struct field carries a `db:"..."` tag, and every computed column carries an `AS` alias — `coalesce(size_bytes, 0)` comes back named `coalesce` without one.
 - The toolchain is Go 1.26.5. Method-based routing (`mux.HandleFunc("POST /v1/signup", ...)`) requires ≥1.22, so 1.26 is comfortably above the floor. Whatever `go mod init` writes into go.mod must match the `golang:` tag in the Dockerfile (Task 13) — a build image older than the go.mod directive fails the container build.
 - All filenames are lowercase, per the repo's CLAUDE.md.
 - Conventional commits (`feat:`, `test:`, `chore:`, `docs:`) on every commit.
@@ -31,9 +36,11 @@
 | `internal/server/auth.go` | Bearer middleware, request-context device/account. |
 | `internal/server/account.go` | `GET /v1/account`. |
 | `internal/server/snapshots.go` | Snapshot begin / finalize / list / download. |
-| `internal/store/store.go` | Postgres connection, migration runner. |
+| `internal/store/store.go` | pgxpool connection, migration runner. |
+| `internal/store/query.go` | Generic `queryOne` / `queryAll` scanning helpers. |
 | `internal/store/accounts.go` | Account + device queries. |
 | `internal/store/snapshots.go` | Snapshot queries. |
+| `internal/store/queries/*.sql` | One SQL statement per file, embedded. |
 | `internal/store/migrations/*.sql` | goose migrations. |
 | `internal/credential/credential.go` | Generate, parse, argon2id hash + verify. |
 | `internal/blob/blob.go` | S3 presigning and server-side object verification. |
@@ -234,16 +241,16 @@ git commit -m "feat: ward-server skeleton with health endpoint"
 **Interfaces:**
 - Consumes: nothing from Task 1.
 - Produces:
-  - `store.Open(dsn string) (*Store, error)`
-  - `(*Store).Close() error`
-  - `(*Store).Migrate() error`
-  - `(*Store).DB() *sql.DB` — used only by tests
+  - `store.Migrate(ctx context.Context, dsn string) error` — package-level, not a method: it opens and closes its own `*sql.DB` and has nothing to do with the pool
+  - `store.Open(ctx context.Context, dsn string) (*Store, error)`
+  - `(*Store).Close()` — returns nothing; `pgxpool.Pool.Close` does not fail
+  - `(*Store).Pool() *pgxpool.Pool` — used only by tests
   - `store.ErrNotFound` — returned by every lookup that misses
 
 - [ ] **Step 1: Add dependencies**
 
 ```bash
-go get github.com/jackc/pgx/v5/stdlib github.com/pressly/goose/v3 github.com/google/uuid
+go get github.com/jackc/pgx/v5 github.com/pressly/goose/v3 github.com/google/uuid
 ```
 
 - [ ] **Step 2: Write `docker-compose.yml`**
@@ -349,12 +356,13 @@ Create `internal/store/store_test.go`:
 package store
 
 import (
+	"context"
 	"os"
 	"testing"
 )
 
-// testStore opens the test database, migrates it, and truncates every table
-// so each test starts from a known-empty state. It skips when
+// testStore migrates the test database, opens a pool, and truncates every
+// table so each test starts from a known-empty state. It skips when
 // WARD_TEST_DATABASE_URL is unset so `go test ./...` works without Docker.
 func testStore(t *testing.T) *Store {
 	t.Helper()
@@ -363,17 +371,19 @@ func testStore(t *testing.T) *Store {
 	if dsn == "" {
 		t.Skip("WARD_TEST_DATABASE_URL not set; run `make up` first")
 	}
+	ctx := context.Background()
 
-	s, err := Open(dsn)
+	if err := Migrate(ctx, dsn); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	s, err := Open(ctx, dsn)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
+	t.Cleanup(s.Close)
 
-	if err := s.Migrate(); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if _, err := s.DB().Exec(`TRUNCATE accounts, devices, snapshots CASCADE`); err != nil {
+	if _, err := s.Pool().Exec(ctx, `TRUNCATE accounts, devices, snapshots CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return s
@@ -381,14 +391,30 @@ func testStore(t *testing.T) *Store {
 
 func TestMigrateCreatesTables(t *testing.T) {
 	s := testStore(t)
+	ctx := context.Background()
 
 	for _, table := range []string{"accounts", "devices", "snapshots"} {
 		var count int
-		if err := s.DB().QueryRow(`SELECT count(*) FROM ` + table).Scan(&count); err != nil {
+		if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&count); err != nil {
 			t.Fatalf("query %s: %v", table, err)
 		}
 		if count != 0 {
 			t.Fatalf("%s has %d rows, want 0", table, count)
+		}
+	}
+}
+
+// Migrate must be safe to run repeatedly — the server calls it on every boot.
+func TestMigrateIsIdempotent(t *testing.T) {
+	dsn := os.Getenv("WARD_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("WARD_TEST_DATABASE_URL not set; run `make up` first")
+	}
+
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if err := Migrate(ctx, dsn); err != nil {
+			t.Fatalf("Migrate run %d: %v", i+1, err)
 		}
 	}
 }
@@ -412,16 +438,24 @@ Create `internal/store/store.go`:
 
 ```go
 // Package store owns all Postgres access for ward-server.
+//
+// Queries run natively through pgx. The only database/sql in this codebase is
+// in Migrate, because goose is deliberately driver-agnostic and takes a
+// *sql.DB; there is no pgxpool path into it.
 package store
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
 
-	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
+	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver, for Migrate only
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 )
 
 //go:embed migrations/*.sql
@@ -432,44 +466,75 @@ var ErrNotFound = errors.New("store: not found")
 
 // Store is the Postgres-backed persistence layer.
 type Store struct {
-	db *sql.DB
+	pool *pgxpool.Pool
 }
 
 // Open connects to Postgres and verifies the connection is usable.
-func Open(dsn string) (*Store, error) {
-	db, err := sql.Open("pgx", dsn)
+func Open(ctx context.Context, dsn string) (*Store, error) {
+	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open postgres: %w", err)
 	}
-	if err := db.Ping(); err != nil {
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
 		return nil, fmt.Errorf("store: ping postgres: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{pool: pool}, nil
 }
 
 // Close releases the connection pool.
-func (s *Store) Close() error {
-	return s.db.Close()
+func (s *Store) Close() {
+	s.pool.Close()
 }
 
-// DB exposes the underlying handle. Tests use it; handlers must not.
-func (s *Store) DB() *sql.DB {
-	return s.db
+// Pool exposes the underlying pool. Tests use it; handlers must not.
+func (s *Store) Pool() *pgxpool.Pool {
+	return s.pool
 }
 
-// Migrate applies every pending migration.
-func (s *Store) Migrate() error {
-	goose.SetBaseFS(migrationsFS)
-	goose.SetLogger(goose.NopLogger())
-	if err := goose.SetDialect("postgres"); err != nil {
-		return fmt.Errorf("store: set goose dialect: %w", err)
+// Migrate applies every pending migration and returns.
+//
+// It opens its own short-lived *sql.DB rather than borrowing the pool: goose
+// requires one, and confining it here keeps database/sql out of every other
+// file. The session locker takes a Postgres advisory lock for the duration,
+// so two server replicas booting at once cannot race each other — migrations
+// run on startup, which makes that a real scenario rather than a theoretical
+// one.
+func Migrate(ctx context.Context, dsn string) error {
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return fmt.Errorf("store: open migration connection: %w", err)
 	}
-	if err := goose.Up(s.db, "migrations"); err != nil {
+	defer func() { _ = db.Close() }()
+
+	// The session locker holds one connection for the whole migration, so the
+	// pool needs room for it plus the connection running the migrations.
+	db.SetMaxOpenConns(2)
+
+	migrations, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		return fmt.Errorf("store: locate migrations: %w", err)
+	}
+
+	locker, err := lock.NewPostgresSessionLocker()
+	if err != nil {
+		return fmt.Errorf("store: build migration locker: %w", err)
+	}
+
+	provider, err := goose.NewProvider(goose.DialectPostgres, db, migrations,
+		goose.WithSessionLocker(locker))
+	if err != nil {
+		return fmt.Errorf("store: build migration provider: %w", err)
+	}
+
+	if _, err := provider.UpContext(ctx); err != nil {
 		return fmt.Errorf("store: run migrations: %w", err)
 	}
 	return nil
 }
 ```
+
+Note the `fs.Sub`: the embed rooted the files at `migrations/`, but `NewProvider` expects an FS whose root *is* the migrations directory.
 
 - [ ] **Step 7: Run the test and confirm it passes**
 
@@ -809,14 +874,15 @@ git commit -m "feat: machine credential generation and argon2id verification"
 ## Task 4: Signup endpoint
 
 **Files:**
-- Create: `internal/store/accounts.go`, `internal/store/accounts_test.go`, `internal/server/signup.go`, `internal/server/signup_test.go`
+- Create: `internal/store/query.go`, `internal/store/accounts.go`, `internal/store/accounts_test.go`, `internal/store/queries/insert_account.sql`, `internal/store/queries/insert_device.sql`, `internal/store/queries/select_account_by_id.sql`, `internal/server/signup.go`, `internal/server/signup_test.go`
 - Modify: `internal/server/server.go` (New takes a store; route added), `cmd/ward-server/main.go` (wires the store)
 
 **Interfaces:**
 - Consumes: `store.Open`, `store.ErrNotFound`, `credential.Generate`.
 - Produces:
-  - `type store.Account struct { ID, Email, Plan string; StorageCapBytes int64; CreatedAt time.Time }`
-  - `type store.Device struct { ID, AccountID, Name, TokenID, CredentialHash, ProvisionedVia string; CreatedAt time.Time }`
+  - `store.queryOne[T](ctx, q querier, sql string, args pgx.NamedArgs) (T, error)` and `store.queryAll[T](...) ([]T, error)` — unexported, used by Task 7 as well
+  - `type store.Account struct { ID, Email, Plan string; StorageCapBytes int64; CreatedAt time.Time }` — every field carrying a `db` tag
+  - `type store.Device struct { ID, AccountID, Name, TokenID, CredentialHash, ProvisionedVia string; CreatedAt time.Time }` — likewise
   - `(*store.Store).CreateAccountWithDevice(ctx context.Context, email, deviceName, tokenID, credentialHash, provisionedVia string) (Account, Device, error)`
   - `(*store.Store).AccountByID(ctx context.Context, id string) (Account, error)`
   - `server.New(st *store.Store) *Server`
@@ -896,7 +962,74 @@ WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable
 
 Expected: FAIL — `s.CreateAccountWithDevice undefined`.
 
-- [ ] **Step 3: Write the store implementation**
+- [ ] **Step 3: Write the query helpers**
+
+Create `internal/store/query.go`:
+
+```go
+package store
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// querier is satisfied by both *pgxpool.Pool and pgx.Tx, so every query
+// helper works identically inside and outside a transaction.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// queryOne runs sql and scans exactly one row into T by column name.
+// It returns pgx.ErrNoRows when nothing matched; callers translate that into
+// store.ErrNotFound where a miss is expected.
+func queryOne[T any](ctx context.Context, q querier, sql string, args pgx.NamedArgs) (T, error) {
+	var zero T
+	rows, err := q.Query(ctx, sql, args)
+	if err != nil {
+		return zero, err
+	}
+	return pgx.CollectOneRow(rows, pgx.RowToStructByName[T])
+}
+
+// queryAll runs sql and scans every row into a []T by column name.
+func queryAll[T any](ctx context.Context, q querier, sql string, args pgx.NamedArgs) ([]T, error) {
+	rows, err := q.Query(ctx, sql, args)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByName[T])
+}
+```
+
+- [ ] **Step 4: Write the SQL files**
+
+Create `internal/store/queries/insert_account.sql`:
+
+```sql
+INSERT INTO accounts (id, email)
+VALUES (@id, @email)
+RETURNING id, email, plan, storage_cap_bytes, created_at;
+```
+
+Create `internal/store/queries/insert_device.sql`:
+
+```sql
+INSERT INTO devices (id, account_id, name, token_id, credential_hash, provisioned_via)
+VALUES (@id, @account_id, @name, @token_id, @credential_hash, @provisioned_via)
+RETURNING id, account_id, name, token_id, credential_hash, provisioned_via, created_at;
+```
+
+Create `internal/store/queries/select_account_by_id.sql`:
+
+```sql
+SELECT id, email, plan, storage_cap_bytes, created_at
+FROM accounts
+WHERE id = @id;
+```
+
+- [ ] **Step 5: Write the store implementation**
 
 Create `internal/store/accounts.go`:
 
@@ -905,67 +1038,75 @@ package store
 
 import (
 	"context"
-	"database/sql"
+	_ "embed"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
+
+//go:embed queries/insert_account.sql
+var insertAccountSQL string
+
+//go:embed queries/insert_device.sql
+var insertDeviceSQL string
+
+//go:embed queries/select_account_by_id.sql
+var selectAccountByIDSQL string
 
 // Account is a ward billing and ownership boundary.
 type Account struct {
-	ID              string
-	Email           string
-	Plan            string
-	StorageCapBytes int64
-	CreatedAt       time.Time
+	ID              string    `db:"id"`
+	Email           string    `db:"email"`
+	Plan            string    `db:"plan"`
+	StorageCapBytes int64     `db:"storage_cap_bytes"`
+	CreatedAt       time.Time `db:"created_at"`
 }
 
 // Device is one machine authorized against an account. Devices own snapshots.
 type Device struct {
-	ID             string
-	AccountID      string
-	Name           string
-	TokenID        string
-	CredentialHash string
-	ProvisionedVia string
-	CreatedAt      time.Time
+	ID             string    `db:"id"`
+	AccountID      string    `db:"account_id"`
+	Name           string    `db:"name"`
+	TokenID        string    `db:"token_id"`
+	CredentialHash string    `db:"credential_hash"`
+	ProvisionedVia string    `db:"provisioned_via"`
+	CreatedAt      time.Time `db:"created_at"`
 }
 
 // CreateAccountWithDevice atomically creates an account and its first device.
 // Either both rows land or neither does — a signup that produced an account
 // with no credential would leave the caller unable to do anything at all.
 func (s *Store) CreateAccountWithDevice(ctx context.Context, email, deviceName, tokenID, credentialHash, provisionedVia string) (Account, Device, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Account{}, Device{}, fmt.Errorf("store: begin tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = tx.Rollback(ctx) }()
 
-	var acct Account
-	err = tx.QueryRowContext(ctx, `
-		INSERT INTO accounts (id, email)
-		VALUES ($1, $2)
-		RETURNING id, email, plan, storage_cap_bytes, created_at`,
-		uuid.NewString(), email,
-	).Scan(&acct.ID, &acct.Email, &acct.Plan, &acct.StorageCapBytes, &acct.CreatedAt)
+	acct, err := queryOne[Account](ctx, tx, insertAccountSQL, pgx.NamedArgs{
+		"id":    uuid.NewString(),
+		"email": email,
+	})
 	if err != nil {
 		return Account{}, Device{}, fmt.Errorf("store: insert account: %w", err)
 	}
 
-	var dev Device
-	err = tx.QueryRowContext(ctx, `
-		INSERT INTO devices (id, account_id, name, token_id, credential_hash, provisioned_via)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id, account_id, name, token_id, credential_hash, provisioned_via, created_at`,
-		uuid.NewString(), acct.ID, deviceName, tokenID, credentialHash, provisionedVia,
-	).Scan(&dev.ID, &dev.AccountID, &dev.Name, &dev.TokenID, &dev.CredentialHash, &dev.ProvisionedVia, &dev.CreatedAt)
+	dev, err := queryOne[Device](ctx, tx, insertDeviceSQL, pgx.NamedArgs{
+		"id":              uuid.NewString(),
+		"account_id":      acct.ID,
+		"name":            deviceName,
+		"token_id":        tokenID,
+		"credential_hash": credentialHash,
+		"provisioned_via": provisionedVia,
+	})
 	if err != nil {
 		return Account{}, Device{}, fmt.Errorf("store: insert device: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return Account{}, Device{}, fmt.Errorf("store: commit signup: %w", err)
 	}
 	return acct, dev, nil
@@ -973,22 +1114,18 @@ func (s *Store) CreateAccountWithDevice(ctx context.Context, email, deviceName, 
 
 // AccountByID looks up a single account.
 func (s *Store) AccountByID(ctx context.Context, id string) (Account, error) {
-	var a Account
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, email, plan, storage_cap_bytes, created_at
-		FROM accounts WHERE id = $1`, id,
-	).Scan(&a.ID, &a.Email, &a.Plan, &a.StorageCapBytes, &a.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
+	acct, err := queryOne[Account](ctx, s.pool, selectAccountByIDSQL, pgx.NamedArgs{"id": id})
+	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
 	if err != nil {
 		return Account{}, fmt.Errorf("store: select account: %w", err)
 	}
-	return a, nil
+	return acct, nil
 }
 ```
 
-- [ ] **Step 4: Run the store tests and confirm they pass**
+- [ ] **Step 6: Run the store tests and confirm they pass**
 
 ```bash
 WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable' go test ./internal/store/ -v
@@ -998,7 +1135,7 @@ Expected: PASS.
 
 Note: `AccountByID` with a non-UUID string returns a driver error rather than `ErrNotFound`. That is acceptable — ids come from the database, never from user input, in P1.
 
-- [ ] **Step 5: Write the failing handler test**
+- [ ] **Step 7: Write the failing handler test**
 
 Create `internal/server/signup_test.go`:
 
@@ -1049,7 +1186,7 @@ func TestSignupRejectsMalformedJSON(t *testing.T) {
 
 Validation runs before the store is touched, so these two cases pass a `nil` store deliberately. The success path is covered end to end in Task 13.
 
-- [ ] **Step 6: Run it and confirm it fails**
+- [ ] **Step 8: Run it and confirm it fails**
 
 ```bash
 go test ./internal/server/ -run TestSignup -v
@@ -1057,7 +1194,7 @@ go test ./internal/server/ -run TestSignup -v
 
 Expected: FAIL — `too many arguments in call to New`.
 
-- [ ] **Step 7: Update `server.go` to take a store and register the route**
+- [ ] **Step 9: Update `server.go` to take a store and register the route**
 
 Replace the `Server`, `New`, and `Routes` definitions in `internal/server/server.go` with:
 
@@ -1083,7 +1220,7 @@ func (s *Server) Routes() http.Handler {
 
 Add `"github.com/pem-sh/ward/internal/store"` to the import block. Update the existing `TestHealthReturnsOK` to call `New(nil)`.
 
-- [ ] **Step 8: Write the signup handler**
+- [ ] **Step 10: Write the signup handler**
 
 Create `internal/server/signup.go`:
 
@@ -1153,7 +1290,7 @@ func (s *Server) handleSignup(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
-- [ ] **Step 9: Run the server tests and confirm they pass**
+- [ ] **Step 11: Run the server tests and confirm they pass**
 
 ```bash
 go test ./internal/server/ -v
@@ -1161,7 +1298,7 @@ go test ./internal/server/ -v
 
 Expected: PASS.
 
-- [ ] **Step 10: Wire the store into the entrypoint**
+- [ ] **Step 12: Wire the store into the entrypoint**
 
 Replace the body of `main` in `cmd/ward-server/main.go`:
 
@@ -1178,17 +1315,22 @@ func main() {
 		os.Exit(1)
 	}
 
-	st, err := store.Open(dsn)
+	ctx := context.Background()
+
+	// Migrations run before the pool opens. They take an advisory lock and
+	// use their own connection, and nothing should serve traffic until the
+	// schema they expect actually exists.
+	if err := store.Migrate(ctx, dsn); err != nil {
+		slog.Error("migrate", "error", err)
+		os.Exit(1)
+	}
+
+	st, err := store.Open(ctx, dsn)
 	if err != nil {
 		slog.Error("open store", "error", err)
 		os.Exit(1)
 	}
-	defer func() { _ = st.Close() }()
-
-	if err := st.Migrate(); err != nil {
-		slog.Error("migrate", "error", err)
-		os.Exit(1)
-	}
+	defer st.Close()
 
 	slog.Info("ward-server listening", "addr", addr)
 	if err := http.ListenAndServe(addr, server.New(st).Routes()); err != nil {
@@ -1198,9 +1340,9 @@ func main() {
 }
 ```
 
-Add `"github.com/pem-sh/ward/internal/store"` to the imports.
+Add `"context"` and `"github.com/pem-sh/ward/internal/store"` to the imports.
 
-- [ ] **Step 11: Verify signup works against a live server**
+- [ ] **Step 13: Verify signup works against a live server**
 
 ```bash
 WARD_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable' go run ./cmd/ward-server &
@@ -1209,7 +1351,7 @@ sleep 2 && curl -s -X POST localhost:8080/v1/signup -d '{"email":"a@example.com"
 
 Expected: a JSON object whose `credential` starts with `ward_`.
 
-- [ ] **Step 12: Commit**
+- [ ] **Step 14: Commit**
 
 ```bash
 git add internal/store internal/server cmd/ward-server
@@ -1221,7 +1363,7 @@ git commit -m "feat: headless signup issuing a machine credential"
 ## Task 5: Bearer authentication
 
 **Files:**
-- Create: `internal/server/auth.go`, `internal/server/auth_test.go`, `internal/server/account.go`
+- Create: `internal/server/auth.go`, `internal/server/auth_test.go`, `internal/server/account.go`, `internal/store/queries/select_device_by_token_id.sql`, `internal/store/queries/touch_device.sql`
 - Modify: `internal/store/accounts.go` (adds `DeviceByTokenID`, `TouchDevice`), `internal/store/accounts_test.go`, `internal/server/server.go` (wraps protected routes)
 
 **Interfaces:**
@@ -1277,37 +1419,57 @@ WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable
 
 Expected: FAIL — `s.DeviceByTokenID undefined`.
 
-- [ ] **Step 3: Add the store methods**
+- [ ] **Step 3: Add the SQL files**
 
-Append to `internal/store/accounts.go`:
+Create `internal/store/queries/select_device_by_token_id.sql`:
+
+```sql
+SELECT id, account_id, name, token_id, credential_hash, provisioned_via, created_at
+FROM devices
+WHERE token_id = @token_id;
+```
+
+Create `internal/store/queries/touch_device.sql`:
+
+```sql
+UPDATE devices
+SET last_seen_at = now()
+WHERE id = @id;
+```
+
+- [ ] **Step 4: Add the store methods**
+
+Append to `internal/store/accounts.go`, and add the two embeds beside the existing ones:
 
 ```go
+//go:embed queries/select_device_by_token_id.sql
+var selectDeviceByTokenIDSQL string
+
+//go:embed queries/touch_device.sql
+var touchDeviceSQL string
+
 // DeviceByTokenID resolves the plaintext lookup half of a credential.
 func (s *Store) DeviceByTokenID(ctx context.Context, tokenID string) (Device, error) {
-	var d Device
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, account_id, name, token_id, credential_hash, provisioned_via, created_at
-		FROM devices WHERE token_id = $1`, tokenID,
-	).Scan(&d.ID, &d.AccountID, &d.Name, &d.TokenID, &d.CredentialHash, &d.ProvisionedVia, &d.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
+	dev, err := queryOne[Device](ctx, s.pool, selectDeviceByTokenIDSQL, pgx.NamedArgs{"token_id": tokenID})
+	if errors.Is(err, pgx.ErrNoRows) {
 		return Device{}, ErrNotFound
 	}
 	if err != nil {
 		return Device{}, fmt.Errorf("store: select device: %w", err)
 	}
-	return d, nil
+	return dev, nil
 }
 
 // TouchDevice records that a device just authenticated.
 func (s *Store) TouchDevice(ctx context.Context, deviceID string) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE devices SET last_seen_at = now() WHERE id = $1`, deviceID); err != nil {
+	if _, err := s.pool.Exec(ctx, touchDeviceSQL, pgx.NamedArgs{"id": deviceID}); err != nil {
 		return fmt.Errorf("store: touch device: %w", err)
 	}
 	return nil
 }
 ```
 
-- [ ] **Step 4: Run the store tests and confirm they pass**
+- [ ] **Step 5: Run the store tests and confirm they pass**
 
 ```bash
 WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable' go test ./internal/store/ -v
@@ -1315,7 +1477,7 @@ WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable
 
 Expected: PASS.
 
-- [ ] **Step 5: Write the failing middleware test**
+- [ ] **Step 6: Write the failing middleware test**
 
 Create `internal/server/auth_test.go`:
 
@@ -1364,7 +1526,7 @@ func TestRequireAuthRejectsBadCredentials(t *testing.T) {
 }
 ```
 
-- [ ] **Step 6: Run it and confirm it fails**
+- [ ] **Step 7: Run it and confirm it fails**
 
 ```bash
 go test ./internal/server/ -run TestRequireAuth -v
@@ -1372,7 +1534,7 @@ go test ./internal/server/ -run TestRequireAuth -v
 
 Expected: FAIL — `s.requireAuth undefined`.
 
-- [ ] **Step 7: Write the middleware**
+- [ ] **Step 8: Write the middleware**
 
 Create `internal/server/auth.go`:
 
@@ -1466,7 +1628,7 @@ func unauthorized(w http.ResponseWriter) {
 }
 ```
 
-- [ ] **Step 8: Write the account handler**
+- [ ] **Step 9: Write the account handler**
 
 Create `internal/server/account.go`:
 
@@ -1511,7 +1673,7 @@ func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
-- [ ] **Step 9: Register the protected route**
+- [ ] **Step 10: Register the protected route**
 
 In `internal/server/server.go`, add to `Routes` after the signup line:
 
@@ -1519,7 +1681,7 @@ In `internal/server/server.go`, add to `Routes` after the signup line:
 	mux.HandleFunc("GET /v1/account", s.requireAuth(s.handleGetAccount))
 ```
 
-- [ ] **Step 10: Run the tests and confirm they pass**
+- [ ] **Step 11: Run the tests and confirm they pass**
 
 ```bash
 go test ./internal/server/ -v
@@ -1527,7 +1689,7 @@ go test ./internal/server/ -v
 
 Expected: PASS.
 
-- [ ] **Step 11: Verify auth end to end by hand**
+- [ ] **Step 12: Verify auth end to end by hand**
 
 ```bash
 WARD_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable' go run ./cmd/ward-server &
@@ -1540,7 +1702,7 @@ kill %1
 
 Expected: the account JSON, then `401`.
 
-- [ ] **Step 12: Commit**
+- [ ] **Step 13: Commit**
 
 ```bash
 git add internal/store internal/server
@@ -1841,14 +2003,15 @@ git commit -m "feat: s3 presigning and server-side object verification"
 ## Task 7: Snapshot lifecycle endpoints
 
 **Files:**
-- Create: `internal/store/snapshots.go`, `internal/store/snapshots_test.go`, `internal/server/snapshots.go`
+- Create: `internal/store/snapshots.go`, `internal/store/snapshots_test.go`, `internal/server/snapshots.go`, and five files under `internal/store/queries/`: `insert_snapshot.sql`, `set_snapshot_object_key.sql`, `commit_snapshot.sql`, `select_snapshot_by_id.sql`, `list_snapshots.sql`
 - Modify: `internal/server/server.go` (New takes a blob store; four routes), `cmd/ward-server/main.go` (wires blob config)
 
 **Interfaces:**
-- Consumes: `blob.Store`, `store.Device`, `deviceFromContext`.
+- Consumes: `blob.Store`, `store.Device`, `deviceFromContext`, `store.queryOne` / `store.queryAll` from Task 4.
 - Produces:
-  - `type store.Snapshot struct { ID, DeviceID, SourcePath, ObjectKey, Checksum, Encryption, State string; SizeBytes int64; ImmutableUntil *time.Time; CreatedAt time.Time }`
+  - `type store.Snapshot struct { ID, DeviceID, SourcePath, ObjectKey, Checksum, Encryption, State string; SizeBytes int64; ImmutableUntil *time.Time; CreatedAt time.Time }` — every field carrying a `db` tag
   - `(*store.Store).CreateSnapshot(ctx context.Context, deviceID, sourcePath, objectKey string) (Snapshot, error)`
+  - `(*store.Store).SetSnapshotObjectKey(ctx context.Context, id, deviceID, objectKey string) (Snapshot, error)`
   - `(*store.Store).CommitSnapshot(ctx context.Context, id, deviceID string, sizeBytes int64, checksum string, immutableUntil time.Time) (Snapshot, error)`
   - `(*store.Store).SnapshotByID(ctx context.Context, id, deviceID string) (Snapshot, error)`
   - `(*store.Store).ListSnapshots(ctx context.Context, deviceID string) ([]Snapshot, error)`
@@ -1970,7 +2133,112 @@ WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable
 
 Expected: FAIL — `s.CreateSnapshot undefined`.
 
-- [ ] **Step 3: Write the store implementation**
+- [ ] **Step 3: Write the SQL files**
+
+All five return the same column list. `size_bytes` and `checksum` are nullable until finalize, so they are coalesced — and the `AS` aliases are required, because without them `RowToStructByName` sees a column named `coalesce` and fails to match anything.
+
+Create `internal/store/queries/insert_snapshot.sql`:
+
+```sql
+INSERT INTO snapshots (id, device_id, source_path, object_key)
+VALUES (@id, @device_id, @source_path, @object_key)
+RETURNING
+    id,
+    device_id,
+    source_path,
+    object_key,
+    coalesce(size_bytes, 0) AS size_bytes,
+    coalesce(checksum, '')  AS checksum,
+    encryption,
+    state,
+    immutable_until,
+    created_at;
+```
+
+Create `internal/store/queries/set_snapshot_object_key.sql`:
+
+```sql
+UPDATE snapshots
+SET object_key = @object_key
+WHERE id = @id
+  AND device_id = @device_id
+RETURNING
+    id,
+    device_id,
+    source_path,
+    object_key,
+    coalesce(size_bytes, 0) AS size_bytes,
+    coalesce(checksum, '')  AS checksum,
+    encryption,
+    state,
+    immutable_until,
+    created_at;
+```
+
+Create `internal/store/queries/commit_snapshot.sql`. The `state = 'pending'` guard is what makes a repeat finalize fail loudly instead of silently rewriting a committed snapshot's checksum:
+
+```sql
+UPDATE snapshots
+SET size_bytes      = @size_bytes,
+    checksum        = @checksum,
+    immutable_until = @immutable_until,
+    state           = 'committed'
+WHERE id = @id
+  AND device_id = @device_id
+  AND state = 'pending'
+RETURNING
+    id,
+    device_id,
+    source_path,
+    object_key,
+    coalesce(size_bytes, 0) AS size_bytes,
+    coalesce(checksum, '')  AS checksum,
+    encryption,
+    state,
+    immutable_until,
+    created_at;
+```
+
+Create `internal/store/queries/select_snapshot_by_id.sql`:
+
+```sql
+SELECT
+    id,
+    device_id,
+    source_path,
+    object_key,
+    coalesce(size_bytes, 0) AS size_bytes,
+    coalesce(checksum, '')  AS checksum,
+    encryption,
+    state,
+    immutable_until,
+    created_at
+FROM snapshots
+WHERE id = @id
+  AND device_id = @device_id;
+```
+
+Create `internal/store/queries/list_snapshots.sql`:
+
+```sql
+SELECT
+    id,
+    device_id,
+    source_path,
+    object_key,
+    coalesce(size_bytes, 0) AS size_bytes,
+    coalesce(checksum, '')  AS checksum,
+    encryption,
+    state,
+    immutable_until,
+    created_at
+FROM snapshots
+WHERE device_id = @device_id
+  AND state = 'committed'
+ORDER BY created_at DESC;
+```
+
+- [ ] **Step 4: Write the store implementation**
 
 Create `internal/store/snapshots.go`:
 
@@ -1979,65 +2247,86 @@ package store
 
 import (
 	"context"
-	"database/sql"
+	_ "embed"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
+
+//go:embed queries/insert_snapshot.sql
+var insertSnapshotSQL string
+
+//go:embed queries/set_snapshot_object_key.sql
+var setSnapshotObjectKeySQL string
+
+//go:embed queries/commit_snapshot.sql
+var commitSnapshotSQL string
+
+//go:embed queries/select_snapshot_by_id.sql
+var selectSnapshotByIDSQL string
+
+//go:embed queries/list_snapshots.sql
+var listSnapshotsSQL string
 
 // Snapshot is one complete archived copy of a source path.
 type Snapshot struct {
-	ID             string
-	DeviceID       string
-	SourcePath     string
-	ObjectKey      string
-	SizeBytes      int64
-	Checksum       string
-	Encryption     string
-	State          string
-	ImmutableUntil *time.Time
-	CreatedAt      time.Time
-}
-
-const snapshotColumns = `id, device_id, source_path, object_key,
-	coalesce(size_bytes, 0), coalesce(checksum, ''), encryption, state,
-	immutable_until, created_at`
-
-func scanSnapshot(row interface{ Scan(...any) error }) (Snapshot, error) {
-	var s Snapshot
-	err := row.Scan(&s.ID, &s.DeviceID, &s.SourcePath, &s.ObjectKey,
-		&s.SizeBytes, &s.Checksum, &s.Encryption, &s.State,
-		&s.ImmutableUntil, &s.CreatedAt)
-	return s, err
+	ID             string     `db:"id"`
+	DeviceID       string     `db:"device_id"`
+	SourcePath     string     `db:"source_path"`
+	ObjectKey      string     `db:"object_key"`
+	SizeBytes      int64      `db:"size_bytes"`
+	Checksum       string     `db:"checksum"`
+	Encryption     string     `db:"encryption"`
+	State          string     `db:"state"`
+	ImmutableUntil *time.Time `db:"immutable_until"`
+	CreatedAt      time.Time  `db:"created_at"`
 }
 
 // CreateSnapshot records a pending snapshot before its bytes are uploaded.
 func (s *Store) CreateSnapshot(ctx context.Context, deviceID, sourcePath, objectKey string) (Snapshot, error) {
-	snap, err := scanSnapshot(s.db.QueryRowContext(ctx, `
-		INSERT INTO snapshots (id, device_id, source_path, object_key)
-		VALUES ($1, $2, $3, $4)
-		RETURNING `+snapshotColumns,
-		uuid.NewString(), deviceID, sourcePath, objectKey))
+	snap, err := queryOne[Snapshot](ctx, s.pool, insertSnapshotSQL, pgx.NamedArgs{
+		"id":          uuid.NewString(),
+		"device_id":   deviceID,
+		"source_path": sourcePath,
+		"object_key":  objectKey,
+	})
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("store: insert snapshot: %w", err)
 	}
 	return snap, nil
 }
 
+// SetSnapshotObjectKey fills in the object key, which cannot be computed
+// until the snapshot id has been generated.
+func (s *Store) SetSnapshotObjectKey(ctx context.Context, id, deviceID, objectKey string) (Snapshot, error) {
+	snap, err := queryOne[Snapshot](ctx, s.pool, setSnapshotObjectKeySQL, pgx.NamedArgs{
+		"id":         id,
+		"device_id":  deviceID,
+		"object_key": objectKey,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Snapshot{}, ErrNotFound
+	}
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("store: set snapshot object key: %w", err)
+	}
+	return snap, nil
+}
+
 // CommitSnapshot marks a pending snapshot committed with its verified size
-// and checksum. The state guard makes this idempotent-safe: a second call
-// matches no rows and reports ErrNotFound rather than silently rewriting a
-// committed snapshot's checksum.
+// and checksum.
 func (s *Store) CommitSnapshot(ctx context.Context, id, deviceID string, sizeBytes int64, checksum string, immutableUntil time.Time) (Snapshot, error) {
-	snap, err := scanSnapshot(s.db.QueryRowContext(ctx, `
-		UPDATE snapshots
-		SET size_bytes = $3, checksum = $4, immutable_until = $5, state = 'committed'
-		WHERE id = $1 AND device_id = $2 AND state = 'pending'
-		RETURNING `+snapshotColumns,
-		id, deviceID, sizeBytes, checksum, immutableUntil))
-	if errors.Is(err, sql.ErrNoRows) {
+	snap, err := queryOne[Snapshot](ctx, s.pool, commitSnapshotSQL, pgx.NamedArgs{
+		"id":              id,
+		"device_id":       deviceID,
+		"size_bytes":      sizeBytes,
+		"checksum":        checksum,
+		"immutable_until": immutableUntil,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
 		return Snapshot{}, ErrNotFound
 	}
 	if err != nil {
@@ -2048,10 +2337,11 @@ func (s *Store) CommitSnapshot(ctx context.Context, id, deviceID string, sizeByt
 
 // SnapshotByID loads one snapshot belonging to deviceID.
 func (s *Store) SnapshotByID(ctx context.Context, id, deviceID string) (Snapshot, error) {
-	snap, err := scanSnapshot(s.db.QueryRowContext(ctx, `
-		SELECT `+snapshotColumns+` FROM snapshots
-		WHERE id = $1 AND device_id = $2`, id, deviceID))
-	if errors.Is(err, sql.ErrNoRows) {
+	snap, err := queryOne[Snapshot](ctx, s.pool, selectSnapshotByIDSQL, pgx.NamedArgs{
+		"id":        id,
+		"device_id": deviceID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
 		return Snapshot{}, ErrNotFound
 	}
 	if err != nil {
@@ -2062,31 +2352,15 @@ func (s *Store) SnapshotByID(ctx context.Context, id, deviceID string) (Snapshot
 
 // ListSnapshots returns a device's committed snapshots, newest first.
 func (s *Store) ListSnapshots(ctx context.Context, deviceID string) ([]Snapshot, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT `+snapshotColumns+` FROM snapshots
-		WHERE device_id = $1 AND state = 'committed'
-		ORDER BY created_at DESC`, deviceID)
+	list, err := queryAll[Snapshot](ctx, s.pool, listSnapshotsSQL, pgx.NamedArgs{"device_id": deviceID})
 	if err != nil {
 		return nil, fmt.Errorf("store: list snapshots: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	var out []Snapshot
-	for rows.Next() {
-		snap, err := scanSnapshot(rows)
-		if err != nil {
-			return nil, fmt.Errorf("store: scan snapshot: %w", err)
-		}
-		out = append(out, snap)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: iterate snapshots: %w", err)
-	}
-	return out, nil
+	return list, nil
 }
 ```
 
-- [ ] **Step 4: Run the store tests and confirm they pass**
+- [ ] **Step 5: Run the store tests and confirm they pass**
 
 ```bash
 WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable' go test ./internal/store/ -v
@@ -2094,7 +2368,7 @@ WARD_TEST_DATABASE_URL='postgres://ward:ward@localhost:5432/ward?sslmode=disable
 
 Expected: PASS.
 
-- [ ] **Step 5: Write the handlers**
+- [ ] **Step 6: Write the handlers**
 
 Create `internal/server/snapshots.go`:
 
@@ -2301,28 +2575,6 @@ func (s *Server) writeSnapshotLookupError(w http.ResponseWriter, err error, what
 }
 ```
 
-- [ ] **Step 6: Add the missing store method**
-
-`handleBeginSnapshot` needs the object key set after the id exists. Append to `internal/store/snapshots.go`:
-
-```go
-// SetSnapshotObjectKey fills in the object key, which cannot be computed
-// until the snapshot id has been generated.
-func (s *Store) SetSnapshotObjectKey(ctx context.Context, id, deviceID, objectKey string) (Snapshot, error) {
-	snap, err := scanSnapshot(s.db.QueryRowContext(ctx, `
-		UPDATE snapshots SET object_key = $3
-		WHERE id = $1 AND device_id = $2
-		RETURNING `+snapshotColumns, id, deviceID, objectKey))
-	if errors.Is(err, sql.ErrNoRows) {
-		return Snapshot{}, ErrNotFound
-	}
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("store: set snapshot object key: %w", err)
-	}
-	return snap, nil
-}
-```
-
 - [ ] **Step 7: Wire the blob store into the server**
 
 In `internal/server/server.go`, update the struct, constructor, and routes:
@@ -2360,7 +2612,7 @@ Add `"github.com/pem-sh/ward/internal/blob"` to the imports. Update every existi
 In `cmd/ward-server/main.go`, insert before the `ListenAndServe` call:
 
 ```go
-	blobs, err := blob.New(context.Background(), blob.Config{
+	blobs, err := blob.New(ctx, blob.Config{
 		Endpoint:        os.Getenv("WARD_S3_ENDPOINT"),
 		PresignEndpoint: os.Getenv("WARD_S3_PRESIGN_ENDPOINT"),
 		Region:          os.Getenv("WARD_S3_REGION"),
@@ -2374,7 +2626,7 @@ In `cmd/ward-server/main.go`, insert before the `ListenAndServe` call:
 	}
 ```
 
-and change the handler to `server.New(st, blobs).Routes()`. Add `"context"` and `"github.com/pem-sh/ward/internal/blob"` to the imports.
+and change the handler to `server.New(st, blobs).Routes()`. Add `"github.com/pem-sh/ward/internal/blob"` to the imports; `context` is already there from Task 4.
 
 - [ ] **Step 9: Run the full test suite**
 
