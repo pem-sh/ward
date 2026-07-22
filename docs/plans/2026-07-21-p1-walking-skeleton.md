@@ -6,12 +6,12 @@
 
 **Architecture:** A Go monolith (`ward-server`) over Postgres and an S3-compatible store, plus a Go CLI (`ward`). Uploads never pass through the server: the client asks for a presigned PUT, uploads directly, then calls finalize, at which point the server independently re-reads the object and verifies its size and SHA-256 before committing the row. Authentication is real from the first commit — a 256-bit machine credential, argon2id-hashed server-side, presented as a bearer token.
 
-**Tech Stack:** Go ≥1.22, Postgres 16, MinIO, `net/http` stdlib routing, `database/sql` with the pgx stdlib driver, goose (migrations), aws-sdk-go-v2 (S3), klauspost/compress (zstd), cobra (CLI), `golang.org/x/crypto/argon2`.
+**Tech Stack:** Go 1.26, Postgres 16, MinIO, `net/http` stdlib routing, `database/sql` with the pgx stdlib driver, goose (migrations), aws-sdk-go-v2 (S3), klauspost/compress (zstd), cobra (CLI), `golang.org/x/crypto/argon2`.
 
 ## Global Constraints
 
 - Module path is `github.com/pem-sh/ward`. All imports use it.
-- Go ≥1.22 is required — `mux.HandleFunc("POST /v1/signup", ...)` method-based routing does not exist in 1.21. The local toolchain is 1.21.0 and must be upgraded (Task 1, Step 1).
+- The toolchain is Go 1.26.5. Method-based routing (`mux.HandleFunc("POST /v1/signup", ...)`) requires ≥1.22, so 1.26 is comfortably above the floor. Whatever `go mod init` writes into go.mod must match the `golang:` tag in the Dockerfile (Task 13) — a build image older than the go.mod directive fails the container build.
 - All filenames are lowercase, per the repo's CLAUDE.md.
 - Conventional commits (`feat:`, `test:`, `chore:`, `docs:`) on every commit.
 - No heavy logic in HTTP handlers or cobra commands. They parse input, call a package, format output. Logic lives in `internal/` packages with unit tests.
@@ -55,15 +55,13 @@
 - Consumes: nothing.
 - Produces: `server.New() *Server`, `(*Server).Routes() http.Handler`, and two unexported helpers used by every later handler: `writeJSON(w http.ResponseWriter, status int, body any)` and `writeError(w http.ResponseWriter, status int, code, message string)`.
 
-- [ ] **Step 1: Upgrade the Go toolchain**
-
-The local toolchain is 1.21.0, which cannot compile this plan's routing.
+- [ ] **Step 1: Confirm the Go toolchain**
 
 ```bash
-brew upgrade go && go version
+go version
 ```
 
-Expected: `go version go1.22` or newer.
+Expected: `go version go1.26.5` or newer. Anything below 1.22 cannot compile this plan's routing.
 
 - [ ] **Step 2: Initialize the module**
 
@@ -4167,8 +4165,10 @@ The exit criterion for all of P1. Everything before this passed in isolation; th
 
 - [ ] **Step 1: Write the Dockerfile**
 
+The `golang:` tag must be at least the `go` directive in `go.mod`. If Task 1 wrote something other than 1.26, match it here.
+
 ```dockerfile
-FROM golang:1.22-alpine AS build
+FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
