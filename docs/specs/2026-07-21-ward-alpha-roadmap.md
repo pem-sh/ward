@@ -107,6 +107,9 @@ delete anything at any time. A Postgres-backed background job (river) prunes sna
 once their immutability has lapsed. `DELETE /v1/targets/{id}` unwatches a target without touching
 its snapshots, which continue to age out under retention.
 
+river is pgx-native and requires pgx rather than `database/sql`, which is a second reason P1's store
+is built on pgxpool: the first background job would otherwise force the migration anyway.
+
 **Exit:** a delete attempt with a valid machine credential returns 403; after pruning, exactly N
 snapshots remain and the oldest surviving one is newer than every pruned one.
 
@@ -146,12 +149,25 @@ stdout. Consequence: an account's email is unverified, and a lost credential mea
 promise is half-delivered in alpha: a stolen credential cannot destroy backups, but a compromised
 *server* still can. This is the most significant gap in the list and the first to close in beta.
 
+Closing it has a prerequisite that is not engineering: **verify compliance-mode Object Lock per
+backend before committing the hosted service to one.** B2 and MinIO support it. R2's support is
+newer and needs re-checking against current documentation rather than assumed. DESIGN.md §7 lists
+R2 and B2 interchangeably, but if compliance mode is the deciding feature they are not
+interchangeable, and the hosted service's storage backend is an expensive thing to change later.
+
 **Platforms.** macOS only. Linux and Windows are unbuilt and untested, though P4 keeps the
 platform-specific surface to one package.
 
 **Storage.** Every snapshot is a complete archive. No incremental, no chunking, no dedup, no
 content-addressing — consistent with DESIGN.md §2's non-goals, and restated here because it is the
 thing most likely to be mistaken for an oversight.
+
+**S3 compatibility.** Alpha runs against MinIO only. It ships a `WARD_S3_CHECKSUMS` knob defaulting
+to `when_required`, because since v1.74.1 the AWS SDK attaches a CRC32 to every upload and validates
+one on every download — behavior that some S3-compatible stores reject or mishandle. Since "any
+S3-compatible store" is a design promise and self-hosters bring arbitrary backends, the compatible
+setting is the default and the stricter one is opt-in; ward's own SHA-256 verification is unaffected
+either way. Actually testing against R2, B2, and other backends is beta work.
 
 **Encryption.** TLS in transit and SSE at rest. No E2E encryption. The `snapshots.encryption` column
 exists from P1 so that adding `e2e-age` later is additive rather than a migration.

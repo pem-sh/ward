@@ -6,7 +6,7 @@
 
 **Architecture:** A Go monolith (`ward-server`) over Postgres and an S3-compatible store, plus a Go CLI (`ward`). Uploads never pass through the server: the client asks for a presigned PUT, uploads directly, then calls finalize, at which point the server independently re-reads the object and verifies its size and SHA-256 before committing the row. Authentication is real from the first commit — a 256-bit machine credential, argon2id-hashed server-side, presented as a bearer token.
 
-**Tech Stack:** Go 1.26, Postgres 16, MinIO, `net/http` stdlib routing, `pgx/v5` used natively via `pgxpool`, goose (migrations), aws-sdk-go-v2 (S3), klauspost/compress (zstd), cobra (CLI), `golang.org/x/crypto/argon2`.
+**Tech Stack:** Go 1.26, Postgres 18, MinIO, `net/http` stdlib routing, `pgx/v5` used natively via `pgxpool`, goose (migrations), aws-sdk-go-v2 (S3), klauspost/compress (zstd), cobra (CLI), `golang.org/x/crypto/argon2`.
 
 ## Global Constraints
 
@@ -260,7 +260,7 @@ MinIO is included now so Task 6 does not have to revisit this file. `minio-init`
 ```yaml
 services:
   postgres:
-    image: postgres:16
+    image: postgres:18
     environment:
       POSTGRES_USER: ward
       POSTGRES_PASSWORD: ward
@@ -1720,7 +1720,8 @@ git commit -m "feat: bearer credential authentication and account endpoint"
 **Interfaces:**
 - Consumes: nothing from earlier tasks.
 - Produces:
-  - `type blob.Config struct { Endpoint, PresignEndpoint, Region, Bucket, AccessKeyID, SecretAccessKey string }`
+  - `type blob.Config struct { Endpoint, PresignEndpoint, Region, Bucket, AccessKeyID, SecretAccessKey, Checksums string }`
+  - `blob.ChecksumsWhenRequired` / `blob.ChecksumsWhenSupported`
   - `blob.New(ctx context.Context, cfg Config) (*Store, error)`
   - `(*blob.Store).PresignPut(ctx context.Context, key string, ttl time.Duration) (url string, expiresAt time.Time, err error)`
   - `(*blob.Store).PresignGet(ctx context.Context, key string, ttl time.Duration) (url string, expiresAt time.Time, err error)`
@@ -1839,7 +1840,44 @@ func TestVerifyMissingObjectFails(t *testing.T) {
 		t.Fatal("Verify on a missing key returned nil error, want a failure")
 	}
 }
+
+// These three are pure and run without MinIO. The default matters: the SDK's
+// own default breaks several S3-compatible stores, so a regression here would
+// silently narrow which backends ward works against.
+func TestResolveChecksumsDefaultsToWhenRequired(t *testing.T) {
+	req, resp, err := resolveChecksums("")
+	if err != nil {
+		t.Fatalf("resolveChecksums: %v", err)
+	}
+	if req != aws.RequestChecksumCalculationWhenRequired {
+		t.Fatalf("request calculation = %v, want when-required", req)
+	}
+	if resp != aws.ResponseChecksumValidationWhenRequired {
+		t.Fatalf("response validation = %v, want when-required", resp)
+	}
+}
+
+func TestResolveChecksumsWhenSupported(t *testing.T) {
+	req, resp, err := resolveChecksums(ChecksumsWhenSupported)
+	if err != nil {
+		t.Fatalf("resolveChecksums: %v", err)
+	}
+	if req != aws.RequestChecksumCalculationWhenSupported {
+		t.Fatalf("request calculation = %v, want when-supported", req)
+	}
+	if resp != aws.ResponseChecksumValidationWhenSupported {
+		t.Fatalf("response validation = %v, want when-supported", resp)
+	}
+}
+
+func TestResolveChecksumsRejectsUnknownMode(t *testing.T) {
+	if _, _, err := resolveChecksums("sometimes"); err == nil {
+		t.Fatal("resolveChecksums accepted an unknown mode")
+	}
+}
 ```
+
+Add `"github.com/aws/aws-sdk-go-v2/aws"` to the test file's imports.
 
 - [ ] **Step 3: Run it and confirm it fails**
 
@@ -1872,6 +1910,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
+// Checksum modes for Config.Checksums.
+const (
+	// ChecksumsWhenRequired sends and validates integrity checksums only
+	// when explicitly asked. This is ward's default — see New.
+	ChecksumsWhenRequired = "when_required"
+	// ChecksumsWhenSupported is the AWS SDK default: a CRC32 on every
+	// upload, validated on every download.
+	ChecksumsWhenSupported = "when_supported"
+)
+
 // Config describes how to reach the object store.
 type Config struct {
 	// Endpoint is what ward-server itself connects to.
@@ -1884,6 +1932,24 @@ type Config struct {
 	Bucket          string
 	AccessKeyID     string
 	SecretAccessKey string
+	// Checksums selects the SDK's integrity-checksum behavior. Empty means
+	// ChecksumsWhenRequired.
+	Checksums string
+}
+
+// resolveChecksums maps a Config.Checksums value onto the SDK's two settings.
+func resolveChecksums(mode string) (aws.RequestChecksumCalculation, aws.ResponseChecksumValidation, error) {
+	switch mode {
+	case "", ChecksumsWhenRequired:
+		return aws.RequestChecksumCalculationWhenRequired,
+			aws.ResponseChecksumValidationWhenRequired, nil
+	case ChecksumsWhenSupported:
+		return aws.RequestChecksumCalculationWhenSupported,
+			aws.ResponseChecksumValidationWhenSupported, nil
+	default:
+		return 0, 0, fmt.Errorf("blob: unknown checksum mode %q (want %q or %q)",
+			mode, ChecksumsWhenRequired, ChecksumsWhenSupported)
+	}
 }
 
 // Store issues presigned URLs and verifies stored objects.
@@ -1894,6 +1960,14 @@ type Store struct {
 }
 
 // New builds a Store from cfg.
+//
+// Checksums default to "when required" rather than the SDK's own default.
+// Since v1.74.1 the S3 module attaches a CRC32 to every upload and validates
+// one on every download, which several S3-compatible stores reject or mishandle.
+// ward's whole premise is "any S3-compatible store", including whatever a
+// self-hoster points it at, so the compatible setting is the default and the
+// stricter one is opt-in. This costs nothing in integrity terms: ward verifies
+// every object with its own SHA-256 at finalize and again at restore.
 func New(ctx context.Context, cfg Config) (*Store, error) {
 	if cfg.Bucket == "" {
 		return nil, errors.New("blob: bucket is required")
@@ -1903,6 +1977,11 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	if cfg.Region == "" {
 		cfg.Region = "us-east-1"
+	}
+
+	requestChecksums, responseChecksums, err := resolveChecksums(cfg.Checksums)
+	if err != nil {
+		return nil, err
 	}
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
@@ -1923,6 +2002,8 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 			// MinIO serves path-style addressing; virtual-host style would
 			// require wildcard DNS for every bucket name.
 			o.UsePathStyle = true
+			o.RequestChecksumCalculation = requestChecksums
+			o.ResponseChecksumValidation = responseChecksums
 		})
 	}
 
@@ -1989,7 +2070,7 @@ func (s *Store) Verify(ctx context.Context, key string) (int64, string, error) {
 WARD_TEST_S3_ENDPOINT=http://localhost:9000 go test ./internal/blob/ -v
 ```
 
-Expected: PASS, 2 tests.
+Expected: PASS, 5 tests. The three `resolveChecksums` cases also pass with `WARD_TEST_S3_ENDPOINT` unset — only the two round-trip tests skip.
 
 - [ ] **Step 6: Commit**
 
@@ -2619,6 +2700,9 @@ In `cmd/ward-server/main.go`, insert before the `ListenAndServe` call:
 		Bucket:          os.Getenv("WARD_S3_BUCKET"),
 		AccessKeyID:     os.Getenv("WARD_S3_ACCESS_KEY_ID"),
 		SecretAccessKey: os.Getenv("WARD_S3_SECRET_ACCESS_KEY"),
+		// Empty means when_required. Self-hosters on a backend that handles
+		// SDK integrity checksums can set when_supported.
+		Checksums: os.Getenv("WARD_S3_CHECKSUMS"),
 	})
 	if err != nil {
 		slog.Error("open blob store", "error", err)
@@ -4654,6 +4738,18 @@ go run ./cmd/ward signup --email you@example.com
 go run ./cmd/ward backup ./some-file.txt
 go run ./cmd/ward restore --out ./restored
 ```
+
+## Object storage compatibility
+
+ward works against any S3-compatible store. One setting matters if you are
+bringing your own:
+
+`WARD_S3_CHECKSUMS` defaults to `when_required`. Since v1.74.1 the AWS SDK
+attaches a CRC32 to every upload and validates one on every download, which
+some S3-compatible stores reject or mishandle. ward turns that off by default
+and verifies every object with its own SHA-256 instead — at finalize on the
+server, and again at restore on the client. If your backend handles the SDK
+checksums correctly and you want them as well, set `when_supported`.
 ````
 
 - [ ] **Step 7: Commit**
