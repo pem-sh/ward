@@ -24,7 +24,9 @@ services:
       - "8333:8333"
       - "9333:9333"
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:9333/cluster/healthz"]
+      # 127.0.0.1, not localhost: the master binds IPv4-only, but /etc/hosts
+      # maps localhost to ::1 first and busybox wget won't fall back to IPv4.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9333/cluster/healthz"]
       interval: 2s
       timeout: 3s
       retries: 30
