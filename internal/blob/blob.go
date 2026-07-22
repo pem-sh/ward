@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 // Package blob wraps the S3-compatible object store that holds snapshots.
 package blob
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package backup performs one backup run: pack, upload, finalize.
 package backup
 

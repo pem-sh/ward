@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package clientconfig locates and reads the ward CLI's on-disk state.
 package clientconfig
 
