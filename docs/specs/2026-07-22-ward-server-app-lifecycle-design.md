@@ -94,7 +94,8 @@ func Run(ctx context.Context, cfg *config.Config) error
 2. `store.Open(ctx, cfg.DatabaseURL)`, `defer st.Close()`.
 3. `blob.New(ctx, cfg.BlobConfig())`.
 4. `server.New(st, blobs).Routes()` to build the handler.
-5. `serve(ctx, cfg.ListenAddr, handler)`.
+5. `net.Listen("tcp", cfg.ListenAddr)` to bind.
+6. `serve(ctx, ln, handler)`.
 
 Each step wraps its error with context and returns it (no `os.Exit`). Startup
 `slog.Info("ward-server listening", ...)` is preserved.
@@ -102,15 +103,23 @@ Each step wraps its error with context and returns it (no `os.Exit`). Startup
 A small, unit-testable helper carries the lifecycle:
 
 ```go
-// serve runs h on addr until ctx is cancelled, then shuts the server down
+// serve runs h on ln until ctx is cancelled, then shuts the server down
 // gracefully within a bounded timeout. It returns nil on a clean shutdown.
-func serve(ctx context.Context, addr string, h http.Handler) error
+func serve(ctx context.Context, ln net.Listener, h http.Handler) error
 ```
 
-`serve` starts `http.Server.ListenAndServe` in a goroutine, waits on
-`ctx.Done()`, then calls `Shutdown` with a bounded timeout (10s). A
-`ListenAndServe` error that is not `http.ErrServerClosed` is returned; a clean
-shutdown returns nil.
+`serve` takes an already-bound `net.Listener` rather than an address. That is
+what makes the graceful-shutdown behavior genuinely testable: a test binds
+`127.0.0.1:0`, reads the real port off `ln.Addr()`, issues a live request, and
+asserts an in-flight request completes while shutdown is underway. Binding
+(`net.Listen(cfg.ListenAddr)`) therefore happens in `Run`, and a bind failure
+is a `Run` error.
+
+`serve` starts `http.Server.Serve(ln)` in a goroutine and selects on both the
+serve error and `ctx.Done()` — selecting on both matters, because waiting only
+on `ctx.Done()` would hang forever if `Serve` failed immediately. On
+cancellation it calls `Shutdown` with a bounded timeout (10s). A `Serve` error
+that is not `http.ErrServerClosed` is returned; a clean shutdown returns nil.
 
 ### `cmd/ward-server/main.go` — thin
 
@@ -141,11 +150,15 @@ and triggers graceful shutdown.
   handler) driven entirely by fakes — proving the seam removes the Postgres/S3
   dependency. Existing tests (including the `New(nil, nil)` health test) stay
   green.
-- **`internal/app` lifecycle test:** verify `serve` returns nil when its context
-  is cancelled (graceful shutdown) and returns the underlying error on a bind
-  failure. Uses an ephemeral listener / `httptest`-style handler — no Postgres,
-  no S3. `Run` itself is not unit-tested against real infra; the e2e round trip
-  covers the full wiring.
+- **`internal/app` lifecycle tests:** using a `127.0.0.1:0` listener and no
+  Postgres or S3 —
+  - an in-flight request completes and `serve` returns nil when the context is
+    cancelled mid-request (graceful shutdown);
+  - `serve` returns the underlying error, rather than hanging, when `Serve`
+    fails.
+  - `Run` returns a startup error (rather than exiting or hanging) when the
+    database is unreachable. `Run` is not otherwise unit-tested against real
+    infra; the e2e round trip covers the full wiring.
 
 ## Non-goals
 
