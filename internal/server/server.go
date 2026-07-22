@@ -7,19 +7,16 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-
-	"github.com/pem-sh/ward/internal/blob"
-	"github.com/pem-sh/ward/internal/store"
 )
 
 // Server holds the dependencies shared by every HTTP handler.
 type Server struct {
-	store *store.Store
-	blobs *blob.Store
+	store Store
+	blobs BlobStore
 }
 
 // New builds a Server over the given store and object store.
-func New(st *store.Store, blobs *blob.Store) *Server {
+func New(st Store, blobs BlobStore) *Server {
 	return &Server{store: st, blobs: blobs}
 }
 
