@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "ward",
+      "credentials": [
+        {
+          "accessKey": "wardlocal",
+          "secretKey": "wardlocalsecret"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

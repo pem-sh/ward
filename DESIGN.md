@@ -43,6 +43,7 @@ Human fallback: `ward login` (browser device flow) and a read-mostly web UI. The
 12. **`ward` agent skill** shipped in the repo (SKILL.md): structured instructions so any coding agent can install, configure, verify, and troubleshoot ward autonomously.
 13. Billing on the hosted service: paid-only, two tiers (see §9), managed via Stripe — upgradable from the CLI (`ward upgrade` / `stripe projects upgrade`).
 14. Cross-platform client: macOS first, then Linux, then Windows. Single static binary.
+15. **S3 immutability conformance suite** shipped in the repo and exposed as `ward conformance` (§9). Immutability is the core promise, and no storage backend gets to claim it on documentation alone — including the one we host on. Shipping it openly also turns "your store should support Object Lock properly" from a caveat in the docs into a command a self-hoster can run.
 
 ### Explicit non-goals (MVP)
 - No continuous/real-time backup, no filesystem watching — scheduled runs only.
@@ -109,6 +110,7 @@ ward devices [list|revoke]
 ward billing [status|setup]      # current plan/usage; upgrade instructions or SPT flow
 ward upgrade [--tier grow]       # move to pay-as-you-grow (via Stripe)
 ward doctor [--fix]              # verify scheduler, connectivity, key validity
+ward conformance --endpoint <u>  # run the S3 immutability conformance suite (§9)
 ```
 
 Agent-facing design rules:
@@ -131,16 +133,24 @@ One scheduler entry total, running `ward backup --all --quiet` (default 24h, con
 
 ## 6. Client Architecture
 
-**Language: Go.** Single static binary, trivial cross-compilation; the genre (restic, rclone, Kopia) proves the fit. Target < 30 MB RSS during a typical backup.
+**Language: Go.** Single static binary, trivial cross-compilation; the genre (restic, rclone, Kopia) proves the fit. Target < 30 MB RSS during a typical backup. SQLite access via `modernc.org/sqlite` — CGO-free, so cross-compiling to macOS, Linux, and Windows needs no per-target toolchain.
 
 ### Backup run (per target)
-1. **Change detection.** Walk target; manifest of `(rel path, size, mtime, xxHash64)`; compare to last-uploaded manifest. Identical → skip, log, exit.
-2. **Snapshot staging.**
-   - Regular files/folders → stream to `.tar.zst`.
-   - **SQLite files** (header magic, not extension): never raw-copy — a live copy can capture a torn, corrupt state. `VACUUM INTO` a temp file (online-backup semantics), archive that, delete temp. Locked by exclusive writer → retry w/ backoff → surface warning in `status`.
+
+**Change detection is per-handler, not a step in front of the handlers.** The two orderings below are not interchangeable, and no single pre-dispatch step is correct for both.
+
+1. **Staging + change detection.**
+   - **Regular files/folders** → walk target; manifest of `(rel path, size, mtime, sha256)`; compare to last-uploaded manifest. Identical → skip, log, exit. Otherwise stream to `.tar.zst`.
+   - **SQLite files** (header magic, not extension): never raw-copy — a live copy can capture a torn, corrupt state. Snapshot via SQLite's **online backup API**, archive that, delete temp. Locked by exclusive writer → retry w/ backoff → surface warning in `status`.
+
+     Order matters: snapshot **first**, then hash the finished snapshot, then compare against the last uploaded snapshot's hash, and skip only on a match. In WAL mode a committed transaction can live entirely in `app.db-wal` while `app.db` is untouched, so hashing the watched path first would silently skip real committed data — indefinitely, for a database under constant writes, which is the case ward exists for.
+
+     Not `VACUUM INTO`: it rebuilds the database, and SQLite documents that VACUUM "may change the ROWIDs of entries in any tables that do not have an explicit INTEGER PRIMARY KEY." A restore with renumbered rows is not a faithful restore. The backup API copies pages and preserves the file as-is.
    - Handler slot generalizes later (Postgres dump, etc.).
-3. **Upload.** `POST /v1/targets/{id}/snapshots` → pre-signed S3 URLs → resumable multipart → finalize with checksum; server verifies before committing.
-4. **Record.** Local state in `~/.local/state/ward/state.db` (SQLite, naturally).
+2. **Upload.** `POST /v1/targets/{id}/snapshots` → pre-signed S3 URLs → resumable multipart → finalize with checksum; server independently re-reads the object and verifies before committing.
+3. **Record.** Local state in `~/.local/state/ward/state.db` (SQLite, naturally).
+
+**Hashing is SHA-256 throughout** — change detection and archive checksums both. The hash is not a performance hint here; it is the sole decision of whether changed data gets backed up at all, so a collision is silent data loss. Targets are small by design, which makes a non-collision-resistant hash a bad trade, and one hash function in the codebase beats two.
 
 Failure handling: backoff within run; next scheduled run retries. Target unsuccessful for > 2× its interval → server flags it → email alert (the one notification that matters: "your backup is silently broken"). Post-MVP: webhook alerts so agents/monitoring can consume the same signal.
 
@@ -162,8 +172,16 @@ Failure handling: backoff within run; next scheduled run retries. Target unsucce
 - **Provisioning endpoint:** implements Stripe's Agentic Provisioning Protocol — account create/link, credential issuance/rotation/revocation, tier changes, owner-vs-actor org mapping. (Hosted service registers in the Projects catalog; endpoint code is open source so the pattern is reusable.)
 - **Web UI (read-mostly):** signup fallback, device-link confirmation, device revocation, usage/billing view. No restore, no file browser in MVP.
 - **Background jobs:** in-process (Postgres-backed queue, e.g. river): retention pruning, usage rollups, stale-backup alerts, Stripe billing sync.
-- **Storage:** `s3://{bucket}/{account_id}/{target_id}/{snapshot_id}.tar.zst`. Hosted on Cloudflare R2 or Backblaze B2 (cheap egress → cheap restores). Self-host: anything S3-compatible incl. MinIO.
-- **Self-host deployment:** one Docker Compose file (`ward-server` + `postgres` + optional `minio`). If self-hosting takes > 10 minutes, we've failed.
+- **Storage:** `s3://{bucket}/{account_id}/{target_id}/{snapshot_id}.tar.zst`, versioned bucket, addressed by `(key, version_id)`. **Hosted on Backblaze B2** — the S3-compatible store with real per-version Object Lock (compliance + governance, retention, legal hold, default bucket retention), cheap egress preserves the cheap-restores property, and no surcharge for Object Lock itself.
+
+  **Cloudflare R2 is ruled out for the canonical bucket.** R2's Bucket Locks are per-prefix retention rules managed through Cloudflare's own control plane, not the S3 `PutObjectRetention` / `PutObjectLockConfiguration` operations, and there is no compliance mode or legal hold. ward sets `immutable_until` per snapshot at upload — a bucket-level rule set behind a second credential system cannot express that. R2 remains viable as a non-canonical replica later.
+
+- **Self-host storage tiers.** Any S3-compatible store works; what differs is which immutability layer you get. The dividing line is not vendor claims but §9's conformance suite:
+  - **Storage-layer immutability (verified):** Backblaze B2, AWS S3, Ceph RGW. Ceph's Object Lock was independently assessed by Cohasset Associates against SEC 17a-4(f), FINRA 4511(c), and CFTC 1.31 — but Ceph is a distributed storage platform, not a Compose service, so it is the documented answer for people already running it, never the default.
+  - **App-layer immutability only:** SeaweedFS (Object Lock advertised; enforcement has repeatedly failed conformance — pending a passing run against a pinned version), Garage (does not implement bucket versioning, and Object Lock is built on versioning, so storage-layer immutability is structurally unavailable).
+  - **Excluded:** MinIO. The community repository was archived read-only on 2026-04-25 and is marked no longer maintained — no releases, no reviewed patches, no official binaries. Shipping an unmaintained storage engine under a durability promise is indefensible. Treat forks with the same skepticism until one demonstrates sustained maintenance.
+
+- **Self-host deployment:** one Docker Compose file (`ward-server` + `postgres` + an S3-compatible store). If self-hosting takes > 10 minutes, we've failed.
 
 ### API surface (MVP)
 ```
@@ -188,21 +206,44 @@ accounts    (id, email, stripe_org_id?, plan, storage_cap_bytes, created_at)
 devices     (id, account_id, name, credential_hash, provisioned_via, last_seen_at)
 targets     (id, account_id, device_id, path, keep_n, interval_hours, created_at)
 snapshots   (id, target_id, size_bytes, checksum, manifest_jsonb,
-             object_key, encryption, immutable_until, created_at)
+             object_key, object_version_id, encryption, immutable_until, created_at)
 usage_daily (account_id, date, bytes_stored)
 ```
 
 Devices own targets — the same path on two machines is two targets; a leaked laptop key can't touch server backups. `provisioned_via` (`stripe_projects | signup | device_flow`) keeps auth paths auditable.
 
+`object_version_id` is captured from the store at finalize and is what restores read by. Object Lock protects a **specific object version**, not a key — none of the lock modes prevent writing a *new* version over a locked one. Resolving a restore by key alone would therefore serve an attacker's overwrite while the genuine, locked snapshot sat intact underneath it.
+
 ## 9. Immutability, Retention, Security
 
 **Immutability is the core promise**, enforced in two layers:
-1. **Application:** no API exists to modify/delete a snapshot before `immutable_until` (creation + retention window, floor of 7 days). Machine credentials create and read — never delete.
-2. **Storage:** S3 Object Lock (compliance mode) on the hosted bucket matching `immutable_until`. Even a fully compromised server can't destroy backups early. Self-hosters always get app-layer; Object Lock if their store supports it.
+1. **Application:** no API exists to modify/delete a snapshot before `immutable_until`. Machine credentials create and read — never delete.
+
+**`immutable_until` is set by the server, not the client: `created_at + 30 days`, flat.** Deriving it from per-target `keep_n` would put a permanent, billable commitment under the control of whoever holds an API key — `--keep 100000` would be a request the server could not refuse and could not undo. A server-side constant removes that entirely rather than bounding it. Start short and raise it later: raising the window is safe, lowering it does nothing to locks already written.
+
+**Immutability window ≠ retention window.** They answer different questions — immutability is "how long can this not be destroyed", retention is "how long do we keep it". Retention stays per-target and client-configurable, because being kept *longer* is never the dangerous direction. One consequence to price in: while immutability is in force it acts as a floor on retention, so a target with `keep_n=3` and daily backups holds ~30 snapshots for the first 30 days rather than 3. Small targets make that cheap, but it is real, and §10's storage caps have to account for it — a user who asked to keep 3 should not be pushed over their cap by our safety margin.
+2. **Storage:** S3 Object Lock in **compliance mode**, per object version, retain-until matching `immutable_until`. Even a fully compromised server can't destroy backups early. On B2 this extends past our own operators: compliance-locked data cannot be unlocked or deleted by Backblaze support on request, which is the "not even the operator" clause enforced by someone other than us. Self-hosters always get app-layer; storage-layer only on a store that passes the conformance suite below.
+
+**Locks bind to versions, not keys.** A PUT over a locked key succeeds and creates a new version — that is correct S3 behavior, not a flaw, and a store that rejects it is non-conformant. ward is insulated because snapshot keys are unique per snapshot id, but the design still records `object_version_id` at finalize and restores by it. Likewise a `DeleteObject` without a version id succeeds and writes a delete marker; the locked version survives beneath it, so restore must resolve through delete markers rather than treating a 200 on DELETE as evidence the data is gone.
+
+**Retention is a one-way ratchet.** Compliance mode forbids shortening a retention period or downgrading the mode while it is in force; extension is permitted, and once the date passes the object deletes normally. That asymmetry is the point, and it is also the hazard: a wrong retain-until date is unfixable, and we pay to store the mistake until it expires. The flat server-set window above is the primary defense — there is no client-supplied number to get wrong. The server additionally rejects any computed `immutable_until` beyond the configured window before signing, so a future change that reintroduces per-target derivation cannot quietly become unbounded. Enabling Object Lock on a bucket is likewise irreversible, and the server's storage credential is scoped to write-with-retention without any governance-bypass capability.
+
+**Conformance suite.** Vendor documentation is not evidence — SeaweedFS accepted `PutObjectRetention` while storing it as inert metadata and permitting immediate deletion (#7194), and a later release still allowed pre-retention deletes against a compliance-locked object (#8350). So the suite ships in the repo as a first-class artifact, runnable by anyone: `ward conformance --endpoint <url> --bucket <name>`. It gates which tier a backend lands in, it runs in CI against every pinned store we ship, and it is genuinely useful to self-hosters deciding what to trust. It asserts at least:
+   - Compliance-locked version: `DeleteObject` **with** version id → `AccessDenied`. `DeleteObject` **without** version id → succeeds, writes a delete marker, locked version still retrievable.
+   - PUT over a locked key succeeds; the locked version remains intact and retrievable by version id.
+   - `GetObjectRetention` reads back the exact mode and retain-until date that was written. This one also runs in the production finalize path — no snapshot row commits until retention is verified, which catches "accepted but not enforced" at write time rather than at restore time.
+   - Retention shortening and mode downgrade fail; extension succeeds.
+   - Lock headers survive multipart: set on `CreateMultipartUpload`, present on the completed object.
+   - Versioning is on and cannot be suspended on a lock-enabled bucket.
+   - Presigned PUT signatures bind the retention headers — stripping or altering them fails the request, so a compromised client cannot upload an unlocked snapshot.
+   - Presigned URL expiry is enforced.
+   - `AbortIncompleteMultipartUpload` lifecycle works, and aborting an in-flight upload never touches completed locked objects. Only this rule plus `Expiration` are asserted — deliberately the subset ward actually needs.
+   - Checksum interplay under our real client config (`when_required`), including whether the backend requires Content-MD5 on PUTs to a lock-enabled bucket.
+   - Clock skew: a retain-until date a few seconds in the past — pin whether it errors or silently no-ops. The silent no-op is the dangerous answer.
 
 This matters double in an agent-first world: an agent with your `WARD_API_KEY` — or a prompt-injected one — structurally *cannot* destroy your backups. The credential's capabilities make the safe thing the only thing.
 
-**Retention:** background job prunes past keep-N once immutability lapses. Per-target, default 30.
+**Retention:** background job prunes past keep-N once immutability lapses — so keep-N is the target size the system converges to, not a hard cap during the immutability window. Per-target, default 30.
 
 **Encryption:** TLS in transit; SSE at rest. **Optional E2E** (post-MVP, architected now): client-side age encryption with passphrase-derived key; `snapshots.encryption` field (`none | sse | e2e-age`) exists from day one so it's additive, not a migration.
 
@@ -217,7 +258,7 @@ Billing rails:
 - **Day 1 (all paths):** Stripe payment links + customer portal. `ward signup` and `ward billing setup` return the link (human-readable and `--json`); one human click attaches payment, then never again. No checkout page ever built.
 - **Goal state (via Stripe Projects):** tier selection at provision time or `stripe projects upgrade`; payment via Shared Payment Token — the one human click disappears.
 - Usage metering from `usage_daily` (Stripe usage-based billing / Metronome as it matures).
-- Unit economics: R2/B2 cost ~$0.005–0.015/GB-month; comfortable margins at these prices.
+- Unit economics: B2 costs ~$0.006/GB-month; comfortable margins at these prices, and Object Lock adds nothing beyond the storage itself.
 
 ## 11. Open Core Split
 
@@ -242,5 +283,8 @@ Hosted-only (closed or config-gated): Stripe billing wiring, Projects catalog re
 - Stripe Projects catalog: application/partnership process and timeline — is developer-preview partnership open, and what does APP conformance testing look like? (Action: start this conversation before launch; backup is an unoccupied category in the catalog.)
 - Naming: `ward` binary collides with Secure Scuttlebutt's CLI; provider slug `ward/vault` vs alternates.
 - Default interval 24h — right default?
-- Immutability floor (7 days) — long enough for the ransomware/rogue-agent story?
+- Immutability window (30 days, server-set) — long enough for the ransomware/rogue-agent story, and cheap enough given it acts as a floor on retention? Raising it later is safe; lowering it does not affect locks already written.
 - Unbilled-signup abuse limits for Path A (7-day grace, 1 GB cap assumed).
+- Which S3-compatible store ships in the self-host Compose file. MinIO is gone, Garage cannot do versioning, and SeaweedFS has an unresolved enforcement record. Resolved by running the §9 conformance suite against pinned candidates — the suite has to exist before the default can be chosen honestly.
+
+*(Resolved: hosted storage backend. R2's Bucket Locks cannot express per-snapshot compliance retention through the S3 API; B2 can. See §7.)*
