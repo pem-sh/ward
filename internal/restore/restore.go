@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package restore downloads a snapshot and unpacks it.
 package restore
 

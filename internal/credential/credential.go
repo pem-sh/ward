@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 // Package credential generates and verifies ward machine credentials.
 //
 // A credential is formatted as ward_<tokenID>_<secret>, where tokenID is a

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package archive packs backup targets into tar.zst streams and unpacks them.
 package archive
 

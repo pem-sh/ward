@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 // Package store owns all Postgres access for ward-server.
 //
 // Queries run natively through pgx. The only database/sql in this codebase is
