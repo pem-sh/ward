@@ -68,23 +68,62 @@ round trip.
 
 The `targets` table, with devices owning targets — the same path on two machines is two targets.
 `ward watch <path> [--keep N]` and `ward unwatch`. Local client state in `~/.local/state/ward/state.db`
-holding a manifest of `(rel path, size, mtime, xxHash64)` per target. Directory walking into
-`.tar.zst`. Upload is skipped entirely when the manifest is unchanged. `ward status`, `ward list`,
+holding a manifest of `(rel path, size, mtime, sha256)` per target — which makes `modernc.org/sqlite`
+the first client dependency that matters, chosen because it is CGO-free and therefore cross-compiles
+to macOS, Linux, and Windows without a toolchain per target. Directory walking into `.tar.zst`.
+Upload is skipped entirely when the manifest is unchanged. `ward status`, `ward list`,
 `ward backup --all`, and restore addressed by target plus snapshot. The soft size guardrail (warn
 above a configurable threshold, default 5 GB) lands here.
+
+Two constraints on how this is built, both of which are painful to retrofit:
+
+**Hashing is SHA-256, from the standard library.** DESIGN.md §6 specifies xxHash64. xxHash is not
+collision-resistant, and here the hash is not a performance hint — it is the sole decision of whether
+a changed file gets backed up at all. A collision means silent data loss, which is the one failure
+this product does not get to have. Targets are small by design, so the cost of SHA-256 is not worth
+the risk it removes. It is also already the archive checksum, so this is one hash function in the
+codebase rather than two.
+
+**Change detection lives behind the handler interface, not in front of it.** The obvious structure —
+hash the source, compare, then dispatch to a handler — is wrong, and P3 explains why. Building it
+that way means tearing it apart one phase later, so P2 defines the handler seam even though the only
+handler is a passthrough that hashes files on disk.
 
 **Exit:** watch a directory, back up twice with no changes, assert the second run uploads nothing;
 touch one file, assert the third run uploads.
 
 ### P3 — SQLite handler
 
-Detection by header magic rather than file extension. `VACUUM INTO` a temp file for online-backup
-semantics, archive that, delete the temp. Retry with backoff when an exclusive writer holds the
-file, surfacing a warning through `ward status` when it ultimately fails. Handler dispatch sits
-behind an interface so a Postgres dump handler slots in later without touching the backup loop.
+Detection by header magic rather than file extension. Snapshot via SQLite's **online backup API**
+(`modernc.org/sqlite` exposes it as `NewBackup`, added in v1.24.0), archive the result, delete the
+temp. Retry with backoff when an exclusive writer holds the file, surfacing a warning through
+`ward status` when it ultimately fails. Handler dispatch sits behind the interface P2 established, so
+a Postgres dump handler slots in later without touching the backup loop.
 
-**Exit:** hammer a live SQLite database with concurrent writes for the duration of a backup; the
-restored copy passes `PRAGMA integrity_check`.
+**Not `VACUUM INTO`**, which DESIGN.md §6 specifies. Both are online-safe, but VACUUM rebuilds the
+database, and SQLite documents that it "may change the ROWIDs of entries in any tables that do not
+have an explicit INTEGER PRIMARY KEY." A restore whose rows have been renumbered is not a faithful
+restore — any external reference to those rowids breaks. For a backup product that is disqualifying,
+whatever the space savings. The backup API copies pages and preserves the file as it is.
+
+**The WAL ordering bug this phase has to fix.** In WAL mode, committed transactions can live entirely
+in `app.db-wal` while `app.db` itself is untouched. So hashing the watched path and skipping on "no
+change" silently skips real, committed data — indefinitely, for a database that is being written to
+constantly, which is exactly the case ward exists for. The order must be inverted for SQLite targets:
+
+1. Take the consistent snapshot first.
+2. Hash the finished snapshot.
+3. Compare that hash to the last uploaded snapshot's hash.
+4. Skip the upload only if they match.
+
+The snapshot is taken every run and discarded when unchanged. That is more work per run than hashing
+a file, and it is not optional — it is the only ordering that is correct for a WAL database. This is
+why P2 must put change detection behind the handler interface: the generic handler compares source
+hashes, the SQLite handler compares snapshot hashes, and no single pre-dispatch step can do both.
+
+**Exit:** hammer a live WAL-mode SQLite database with concurrent writes for the duration of a backup;
+the restored copy passes `PRAGMA integrity_check`. Then commit a transaction that lands only in the
+WAL, run a backup, and assert it is **not** skipped.
 
 ### P4 — Scheduling
 
@@ -203,9 +242,17 @@ stay thin — parse, call, format.
 
 ## 6. Sequencing notes
 
-P2 through P5 are independent enough to reorder if something turns out harder than expected. P1
-must come first because everything tests against it, and P6 must come after P5 because quota
+P1 must come first because everything tests against it. P6 must come after P5, because quota
 enforcement needs retention to define what storage a plan is actually holding.
+
+P4 and P5 are genuinely independent and could run in parallel: P4 is entirely client-side (launchd,
+`doctor`), P5 entirely server-side (immutability rules, pruning). Both need P2's `targets` table
+first.
+
+**P2 and P3 are not parallelizable**, despite looking like it. P3's WAL ordering requirement dictates
+the shape of P2's change detection — the handler interface has to exist before change detection is
+written, or change detection gets built in the wrong place and rewritten. Build P2 first, and build
+its handler seam with P3's requirement already in view.
 
 Auth beyond P1's machine credential — email verification, device flow, account recovery, a human
 web session — was considered as a phase before P6 and deferred. Billing in alpha attaches to a
