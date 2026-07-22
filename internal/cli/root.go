@@ -33,8 +33,3 @@ func authenticatedClient() (*client.Client, error) {
 	}
 	return client.New(cfg.ServerURL, cfg.Credential), nil
 }
-
-// Temporary stub, replaced in Task 12.
-func newRestoreCommand() *cobra.Command {
-	return &cobra.Command{Use: "restore", Hidden: true, RunE: func(*cobra.Command, []string) error { return nil }}
-}
