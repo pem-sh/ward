@@ -6,17 +6,19 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/pem-sh/ward/internal/blob"
 	"github.com/pem-sh/ward/internal/store"
 )
 
 // Server holds the dependencies shared by every HTTP handler.
 type Server struct {
 	store *store.Store
+	blobs *blob.Store
 }
 
-// New builds a Server over the given store.
-func New(st *store.Store) *Server {
-	return &Server{store: st}
+// New builds a Server over the given store and object store.
+func New(st *store.Store, blobs *blob.Store) *Server {
+	return &Server{store: st, blobs: blobs}
 }
 
 // Routes returns the fully wired API handler.
@@ -25,6 +27,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("POST /v1/signup", s.handleSignup)
 	mux.HandleFunc("GET /v1/account", s.requireAuth(s.handleGetAccount))
+	mux.HandleFunc("POST /v1/snapshots", s.requireAuth(s.handleBeginSnapshot))
+	mux.HandleFunc("POST /v1/snapshots/{id}/finalize", s.requireAuth(s.handleFinalizeSnapshot))
+	mux.HandleFunc("GET /v1/snapshots", s.requireAuth(s.handleListSnapshots))
+	mux.HandleFunc("GET /v1/snapshots/{id}/download", s.requireAuth(s.handleDownloadSnapshot))
 	return mux
 }
 
