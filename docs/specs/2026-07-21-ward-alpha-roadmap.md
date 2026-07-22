@@ -55,7 +55,9 @@ ward-server + Postgres + MinIO, and a migration tool.
 Server: `POST /v1/signup` creates account, device, and a 256-bit machine credential — returned once
 in the response, stored only as an argon2id hash. Bearer middleware on everything else. Upload is
 begin → presigned PUT → finalize-with-checksum, where the server independently verifies size and
-checksum against the object before committing the row. Download is a presigned GET.
+checksum against the object before committing the row, and records the `object_version_id` the store
+returns. Download is a presigned GET **resolved by version id**, not by key — cheap now, and the
+prerequisite for Object Lock in P5 (see the immutability gap in §4).
 
 Client: `ward signup --email`, credential written to `~/.config/ward/credentials` at 0600 with
 `WARD_API_KEY` taking precedence, `ward backup <file>` (single file, whole-archive, every time),
@@ -149,6 +151,11 @@ its snapshots, which continue to age out under retention.
 river is pgx-native and requires pgx rather than `database/sql`, which is a second reason P1's store
 is built on pgxpool: the first background job would otherwise force the migration anyway.
 
+Storage-layer immutability stays in beta, but P5 is where the **conformance suite** would land if it
+were pulled forward, and there is a case for doing so: it is the gate on whether SeaweedFS — alpha's
+own local store — may be labeled anything more than app-layer. Left in beta here because alpha makes
+no storage-layer claim, so there is nothing yet to be wrong about.
+
 **Exit:** a delete attempt with a valid machine credential returns 403; after pruning, exactly N
 snapshots remain and the oldest surviving one is newer than every pruned one.
 
@@ -188,11 +195,17 @@ stdout. Consequence: an account's email is unverified, and a lost credential mea
 promise is half-delivered in alpha: a stolen credential cannot destroy backups, but a compromised
 *server* still can. This is the most significant gap in the list and the first to close in beta.
 
-Closing it has a prerequisite that is not engineering: **verify compliance-mode Object Lock per
-backend before committing the hosted service to one.** B2 and MinIO support it. R2's support is
-newer and needs re-checking against current documentation rather than assumed. DESIGN.md §7 lists
-R2 and B2 interchangeably, but if compliance mode is the deciding feature they are not
-interchangeable, and the hosted service's storage backend is an expensive thing to change later.
+The backend question behind it is now **resolved**: Backblaze B2 for the hosted service. R2's Bucket
+Locks are per-prefix rules in Cloudflare's own control plane rather than S3 `PutObjectRetention`,
+with no compliance mode, so they cannot express per-snapshot retention. See DESIGN.md §7.
+
+What alpha does carry forward is the **plumbing**, so beta is a configuration change rather than a
+schema migration and a rewritten restore path: `object_version_id` is stored at finalize from P1
+onward, and restores resolve by version id rather than by key (§P1). Object Lock protects a specific
+object *version*, and a PUT over a locked key legitimately creates a new one — so a restore that
+resolved by key alone would hand back an attacker's overwrite while the genuine locked snapshot sat
+intact underneath. Retrofitting that later would mean a migration plus reworking the one code path
+whose correctness matters most.
 
 **Platforms.** macOS only. Linux and Windows are unbuilt and untested, though P4 keeps the
 platform-specific surface to one package.
@@ -201,12 +214,26 @@ platform-specific surface to one package.
 content-addressing — consistent with DESIGN.md §2's non-goals, and restated here because it is the
 thing most likely to be mistaken for an oversight.
 
-**S3 compatibility.** Alpha runs against MinIO only. It ships a `WARD_S3_CHECKSUMS` knob defaulting
-to `when_required`, because since v1.74.1 the AWS SDK attaches a CRC32 to every upload and validates
-one on every download — behavior that some S3-compatible stores reject or mishandle. Since "any
-S3-compatible store" is a design promise and self-hosters bring arbitrary backends, the compatible
-setting is the default and the stricter one is opt-in; ward's own SHA-256 verification is unaffected
-either way. Actually testing against R2, B2, and other backends is beta work.
+**S3 compatibility.** Alpha runs against one local store — SeaweedFS, pinned. **Not MinIO:** its
+community repository was archived read-only on 2026-04-25 and is marked no longer maintained, and a
+durability product cannot ship an unmaintained storage engine in its default Compose file.
+
+Alpha ships a `WARD_S3_CHECKSUMS` knob defaulting to `when_required`, because since v1.74.1 the AWS
+SDK attaches a CRC32 to every upload and validates one on every download — behavior some
+S3-compatible stores reject or mishandle. The compatible setting is the default and the stricter one
+is opt-in; ward's own SHA-256 verification is unaffected either way.
+
+Testing against B2 and other backends is beta work, and the mechanism for it is the next entry.
+
+**Conformance suite.** No `ward conformance` command (DESIGN.md §2.15, §9). This is the artifact that
+decides which backends may claim storage-layer immutability, so it belongs with the Object Lock work
+in beta, not before it — there is nothing to conform to while alpha is app-layer only. It matters
+here for one reason: **SeaweedFS is alpha's local store and has an unresolved enforcement record.**
+It accepted `PutObjectRetention` while storing it as inert metadata and allowing immediate deletion
+(#7194), and a later release still permitted pre-retention deletes against a compliance-locked object
+(#8350). For alpha this is harmless, because alpha claims app-layer immutability only. It becomes
+disqualifying the moment ward claims otherwise, and the suite — not the vendor's documentation — is
+what settles it.
 
 **Encryption.** TLS in transit and SSE at rest. No E2E encryption. The `snapshots.encryption` column
 exists from P1 so that adding `e2e-age` later is additive rather than a migration.
