@@ -77,12 +77,11 @@ above a configurable threshold, default 5 GB) lands here.
 
 Two constraints on how this is built, both of which are painful to retrofit:
 
-**Hashing is SHA-256, from the standard library.** DESIGN.md §6 specifies xxHash64. xxHash is not
-collision-resistant, and here the hash is not a performance hint — it is the sole decision of whether
-a changed file gets backed up at all. A collision means silent data loss, which is the one failure
-this product does not get to have. Targets are small by design, so the cost of SHA-256 is not worth
-the risk it removes. It is also already the archive checksum, so this is one hash function in the
-codebase rather than two.
+**Hashing is SHA-256, from the standard library.** The hash is not a performance hint — it is the
+sole decision of whether a changed file gets backed up at all, so a collision is silent data loss.
+Targets are small by design, which makes a non-collision-resistant hash a bad trade. It is also
+already the archive checksum, so this is one hash function in the codebase rather than two.
+(DESIGN.md §6 originally specified xxHash64; it was corrected to match.)
 
 **Change detection lives behind the handler interface, not in front of it.** The obvious structure —
 hash the source, compare, then dispatch to a handler — is wrong, and P3 explains why. Building it
@@ -100,11 +99,12 @@ temp. Retry with backoff when an exclusive writer holds the file, surfacing a wa
 `ward status` when it ultimately fails. Handler dispatch sits behind the interface P2 established, so
 a Postgres dump handler slots in later without touching the backup loop.
 
-**Not `VACUUM INTO`**, which DESIGN.md §6 specifies. Both are online-safe, but VACUUM rebuilds the
-database, and SQLite documents that it "may change the ROWIDs of entries in any tables that do not
-have an explicit INTEGER PRIMARY KEY." A restore whose rows have been renumbered is not a faithful
-restore — any external reference to those rowids breaks. For a backup product that is disqualifying,
-whatever the space savings. The backup API copies pages and preserves the file as it is.
+**Not `VACUUM INTO`.** Both are online-safe, but VACUUM rebuilds the database, and SQLite documents
+that it "may change the ROWIDs of entries in any tables that do not have an explicit INTEGER PRIMARY
+KEY." A restore whose rows have been renumbered is not a faithful restore — any external reference to
+those rowids breaks. For a backup product that is disqualifying, whatever the space savings. The
+backup API copies pages and preserves the file as it is. (DESIGN.md §6 originally specified
+`VACUUM INTO`; it was corrected to match.)
 
 **The WAL ordering bug this phase has to fix.** In WAL mode, committed transactions can live entirely
 in `app.db-wal` while `app.db` itself is untouched. So hashing the watched path and skipping on "no

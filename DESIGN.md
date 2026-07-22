@@ -131,16 +131,24 @@ One scheduler entry total, running `ward backup --all --quiet` (default 24h, con
 
 ## 6. Client Architecture
 
-**Language: Go.** Single static binary, trivial cross-compilation; the genre (restic, rclone, Kopia) proves the fit. Target < 30 MB RSS during a typical backup.
+**Language: Go.** Single static binary, trivial cross-compilation; the genre (restic, rclone, Kopia) proves the fit. Target < 30 MB RSS during a typical backup. SQLite access via `modernc.org/sqlite` — CGO-free, so cross-compiling to macOS, Linux, and Windows needs no per-target toolchain.
 
 ### Backup run (per target)
-1. **Change detection.** Walk target; manifest of `(rel path, size, mtime, xxHash64)`; compare to last-uploaded manifest. Identical → skip, log, exit.
-2. **Snapshot staging.**
-   - Regular files/folders → stream to `.tar.zst`.
-   - **SQLite files** (header magic, not extension): never raw-copy — a live copy can capture a torn, corrupt state. `VACUUM INTO` a temp file (online-backup semantics), archive that, delete temp. Locked by exclusive writer → retry w/ backoff → surface warning in `status`.
+
+**Change detection is per-handler, not a step in front of the handlers.** The two orderings below are not interchangeable, and no single pre-dispatch step is correct for both.
+
+1. **Staging + change detection.**
+   - **Regular files/folders** → walk target; manifest of `(rel path, size, mtime, sha256)`; compare to last-uploaded manifest. Identical → skip, log, exit. Otherwise stream to `.tar.zst`.
+   - **SQLite files** (header magic, not extension): never raw-copy — a live copy can capture a torn, corrupt state. Snapshot via SQLite's **online backup API**, archive that, delete temp. Locked by exclusive writer → retry w/ backoff → surface warning in `status`.
+
+     Order matters: snapshot **first**, then hash the finished snapshot, then compare against the last uploaded snapshot's hash, and skip only on a match. In WAL mode a committed transaction can live entirely in `app.db-wal` while `app.db` is untouched, so hashing the watched path first would silently skip real committed data — indefinitely, for a database under constant writes, which is the case ward exists for.
+
+     Not `VACUUM INTO`: it rebuilds the database, and SQLite documents that VACUUM "may change the ROWIDs of entries in any tables that do not have an explicit INTEGER PRIMARY KEY." A restore with renumbered rows is not a faithful restore. The backup API copies pages and preserves the file as-is.
    - Handler slot generalizes later (Postgres dump, etc.).
-3. **Upload.** `POST /v1/targets/{id}/snapshots` → pre-signed S3 URLs → resumable multipart → finalize with checksum; server verifies before committing.
-4. **Record.** Local state in `~/.local/state/ward/state.db` (SQLite, naturally).
+2. **Upload.** `POST /v1/targets/{id}/snapshots` → pre-signed S3 URLs → resumable multipart → finalize with checksum; server independently re-reads the object and verifies before committing.
+3. **Record.** Local state in `~/.local/state/ward/state.db` (SQLite, naturally).
+
+**Hashing is SHA-256 throughout** — change detection and archive checksums both. The hash is not a performance hint here; it is the sole decision of whether changed data gets backed up at all, so a collision is silent data loss. Targets are small by design, which makes a non-collision-resistant hash a bad trade, and one hash function in the codebase beats two.
 
 Failure handling: backoff within run; next scheduled run retries. Target unsuccessful for > 2× its interval → server flags it → email alert (the one notification that matters: "your backup is silently broken"). Post-MVP: webhook alerts so agents/monitoring can consume the same signal.
 
