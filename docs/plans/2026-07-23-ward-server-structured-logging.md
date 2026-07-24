@@ -1,3 +1,12 @@
+<!--
+REUSE-IgnoreStart
+
+This plan quotes SPDX headers as example content. Without this marker, REUSE
+reads those quotes as license declarations for the plan itself, and the prose
+that follows one on the same line parses as an invalid license expression.
+The plan's own license comes from the docs/** glob in REUSE.toml.
+-->
+
 # ward-server Structured Logging Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
@@ -12,7 +21,7 @@
 
 ## Global Constraints
 
-- **License headers:** every new `.go` file under `internal/logging/`, `internal/server/`, `internal/app/`, and `cmd/ward-server/` starts with the line `// SPDX-License-Identifier: FSL-1.1-ALv2` followed by a blank line. `internal/config/` files carry no SPDX header — match the sibling files already in the directory.
+- **License headers:** every new `.go` file under `internal/logging/`, `internal/server/`, `internal/app/`, `internal/config/`, and `cmd/ward-server/` opens with an `SPDX-License-Identifier` line naming `FSL-1.1-ALv2`, then a blank line. New top-level packages must also be added to a glob in `REUSE.toml`, or `test/license` and `reuse lint` both fail in CI.
 - **Formatting:** CI fails on any file `gofmt -l .` reports. Run it before every commit.
 - **Linting:** CI runs `golangci-lint` with govet, staticcheck, errcheck, ineffassign, and unused enabled. No unused symbols, no ignored errors.
 - **Tests run with `-race`:** CI runs `go test -race ./...`. Anything shared across goroutines needs a mutex.
@@ -31,7 +40,8 @@ The whole logging primitive: build a logger, put one on a context, take one off.
 - Create: `internal/logging/logging.go`
 - Create: `internal/logging/logging_test.go`
 - Modify: `go.mod`, `go.sum` (add `github.com/lmittmann/tint`)
-- Modify: `LICENSING.md:36-41` (add the new package to the server table)
+- Modify: `REUSE.toml` (add `internal/logging/**` to the server annotation)
+- Modify: `LICENSING.md` (add the package to the server prose list)
 
 **Interfaces:**
 - Consumes: nothing.
@@ -198,18 +208,27 @@ Expected: `ok  github.com/pem-sh/ward/internal/logging`
 
 - [ ] **Step 6: Record the package's license bucket**
 
-In `LICENSING.md`, add a row to the server-side table (the one containing `internal/credential/`), keeping the existing table formatting:
+`REUSE.toml` is the authoritative path-to-license map and `test/license` fails on any tracked file matching no glob. Add the package to the server annotation table, keeping the list alphabetical:
 
-```markdown
-| `internal/logging/` | Server logging setup and request-scoped loggers |
+```toml
+    "internal/logging/**",
 ```
+
+Then add it to the prose list in `LICENSING.md` describing what the server license applies to, alongside `internal/app` and `internal/config`.
+
+Verify both halves:
+
+```bash
+go test ./test/license/
+```
+Expected: PASS. CI additionally runs `reuse lint`, which fails if any file lacks copyright or license information.
 
 - [ ] **Step 7: Format and commit**
 
 ```bash
 gofmt -l .
-go test -race ./internal/logging/
-git add go.mod go.sum internal/logging LICENSING.md
+go test -race ./internal/logging/ ./test/license/
+git add go.mod go.sum internal/logging LICENSING.md REUSE.toml
 git commit -m "feat(logging): add key=value logger with context propagation"
 ```
 Expected: `gofmt -l .` prints nothing.
@@ -1192,3 +1211,5 @@ make up && make test && make e2e && make down
 - [ ] `WARD_LOG_LEVEL=bogus` exits 1 before serving
 - [ ] A single `request_id` traces one request across the completion line and its handler logs
 - [ ] `X-Request-Id` is echoed on every response
+
+<!-- REUSE-IgnoreEnd -->
