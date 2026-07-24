@@ -4,9 +4,9 @@ package server
 
 import (
 	"errors"
-	"log/slog"
 	"net/http"
 
+	"github.com/pem-sh/ward/internal/logging"
 	"github.com/pem-sh/ward/internal/store"
 )
 
@@ -26,7 +26,7 @@ func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 			writeError(r.Context(), w, http.StatusNotFound, "NOT_FOUND", "account not found")
 			return
 		}
-		slog.Error("load account", "error", err)
+		logging.From(r.Context()).Error("load account", "error", err)
 		writeError(r.Context(), w, http.StatusInternalServerError, "INTERNAL", "could not load the account")
 		return
 	}

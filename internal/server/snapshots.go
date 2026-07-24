@@ -6,11 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/pem-sh/ward/internal/logging"
 	"github.com/pem-sh/ward/internal/store"
 )
 
@@ -84,7 +84,7 @@ func (s *Server) handleBeginSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	snap, err := s.store.CreateSnapshot(r.Context(), dev.ID, sourcePath, "")
 	if err != nil {
-		slog.Error("create snapshot", "error", err)
+		logging.From(r.Context()).Error("create snapshot", "error", err)
 		writeError(r.Context(), w, http.StatusInternalServerError, "INTERNAL", "could not create the snapshot")
 		return
 	}
@@ -93,14 +93,14 @@ func (s *Server) handleBeginSnapshot(w http.ResponseWriter, r *http.Request) {
 	key := dev.AccountID + "/" + dev.ID + "/" + snap.ID + ".tar.zst"
 	snap, err = s.store.SetSnapshotObjectKey(r.Context(), snap.ID, dev.ID, key)
 	if err != nil {
-		slog.Error("set object key", "error", err)
+		logging.From(r.Context()).Error("set object key", "error", err)
 		writeError(r.Context(), w, http.StatusInternalServerError, "INTERNAL", "could not create the snapshot")
 		return
 	}
 
 	uploadURL, expiresAt, err := s.blobs.PresignPut(r.Context(), key, uploadURLTTL)
 	if err != nil {
-		slog.Error("presign upload", "error", err)
+		logging.From(r.Context()).Error("presign upload", "error", err)
 		writeError(r.Context(), w, http.StatusInternalServerError, "INTERNAL", "could not create an upload url")
 		return
 	}
@@ -133,12 +133,12 @@ func (s *Server) handleFinalizeSnapshot(w http.ResponseWriter, r *http.Request) 
 	// trusting the numbers the client just reported.
 	size, checksum, versionID, err := s.blobs.Verify(r.Context(), snap.ObjectKey)
 	if err != nil {
-		slog.Error("verify object", "error", err, "snapshot_id", id)
+		logging.From(r.Context()).Error("verify object", "error", err, "snapshot_id", id)
 		writeError(r.Context(), w, http.StatusBadRequest, "UPLOAD_NOT_FOUND", "the uploaded object could not be read")
 		return
 	}
 	if size != req.SizeBytes || checksum != req.Checksum {
-		slog.Warn("checksum mismatch", "snapshot_id", id,
+		logging.From(r.Context()).Warn("checksum mismatch", "snapshot_id", id,
 			"stored_size", size, "claimed_size", req.SizeBytes,
 			"stored_checksum", checksum, "claimed_checksum", req.Checksum)
 		writeError(r.Context(), w, http.StatusBadRequest, "CHECKSUM_MISMATCH",
@@ -160,7 +160,7 @@ func (s *Server) handleListSnapshots(w http.ResponseWriter, r *http.Request) {
 
 	list, err := s.store.ListSnapshots(r.Context(), dev.ID)
 	if err != nil {
-		slog.Error("list snapshots", "error", err)
+		logging.From(r.Context()).Error("list snapshots", "error", err)
 		writeError(r.Context(), w, http.StatusInternalServerError, "INTERNAL", "could not list snapshots")
 		return
 	}
@@ -187,7 +187,7 @@ func (s *Server) handleDownloadSnapshot(w http.ResponseWriter, r *http.Request) 
 
 	url, expiresAt, err := s.blobs.PresignGet(r.Context(), snap.ObjectKey, snap.ObjectVersionID, downloadURLTTL)
 	if err != nil {
-		slog.Error("presign download", "error", err)
+		logging.From(r.Context()).Error("presign download", "error", err)
 		writeError(r.Context(), w, http.StatusInternalServerError, "INTERNAL", "could not create a download url")
 		return
 	}
@@ -200,6 +200,6 @@ func (s *Server) writeSnapshotLookupError(ctx context.Context, w http.ResponseWr
 		writeError(ctx, w, http.StatusNotFound, "SNAPSHOT_NOT_FOUND", "snapshot not found")
 		return
 	}
-	slog.Error(what, "error", err)
+	logging.From(ctx).Error(what, "error", err)
 	writeError(ctx, w, http.StatusInternalServerError, "INTERNAL", "could not access the snapshot")
 }

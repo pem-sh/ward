@@ -5,11 +5,11 @@ package server
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/pem-sh/ward/internal/credential"
+	"github.com/pem-sh/ward/internal/logging"
 	"github.com/pem-sh/ward/internal/store"
 )
 
@@ -37,7 +37,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		dev, err := s.store.DeviceByTokenID(r.Context(), tokenID)
 		if err != nil {
 			if !errors.Is(err, store.ErrNotFound) {
-				slog.Error("lookup device", "error", err)
+				logging.From(r.Context()).Error("lookup device", "error", err)
 			}
 			unauthorized(r.Context(), w)
 			return
@@ -45,7 +45,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 
 		valid, err := credential.Verify(secret, dev.CredentialHash)
 		if err != nil {
-			slog.Error("verify credential", "error", err, "device_id", dev.ID)
+			logging.From(r.Context()).Error("verify credential", "error", err, "device_id", dev.ID)
 			unauthorized(r.Context(), w)
 			return
 		}
@@ -56,7 +56,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 
 		if err := s.store.TouchDevice(r.Context(), dev.ID); err != nil {
 			// Not fatal: last_seen_at is a convenience, not a control.
-			slog.Warn("touch device", "error", err, "device_id", dev.ID)
+			logging.From(r.Context()).Warn("touch device", "error", err, "device_id", dev.ID)
 		}
 
 		next(w, r.WithContext(context.WithValue(r.Context(), deviceContextKey, dev)))
