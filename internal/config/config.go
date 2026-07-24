@@ -11,6 +11,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 
 	"github.com/caarlos0/env/v11"
 
@@ -27,6 +28,12 @@ type Config struct {
 	ListenAddr string `env:"WARD_LISTEN_ADDR" envDefault:":8080"`
 	// DatabaseURL is the Postgres DSN. Required: the server cannot run without it.
 	DatabaseURL string `env:"WARD_DATABASE_URL,required"`
+
+	// LogLevel is the minimum severity that reaches stderr. slog.Level
+	// implements encoding.TextUnmarshaler, so env parses "debug", "INFO",
+	// "warn", "error" (any case) with no help from us, and rejects anything
+	// else before the server starts.
+	LogLevel slog.Level `env:"WARD_LOG_LEVEL" envDefault:"info"`
 
 	// S3 configures the object store that holds snapshots.
 	S3 S3Config `envPrefix:"WARD_S3_"`
