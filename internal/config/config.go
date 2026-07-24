@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 // Package config centralizes every environment variable the server reads.
 //
 // The server calls Load exactly once at startup. Load reads the environment,

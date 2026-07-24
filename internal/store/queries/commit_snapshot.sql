@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: FSL-1.1-ALv2
+
 UPDATE snapshots
 SET size_bytes        = @size_bytes,
     checksum          = @checksum,

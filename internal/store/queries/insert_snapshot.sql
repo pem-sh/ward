@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: FSL-1.1-ALv2
+
 INSERT INTO snapshots (id, device_id, source_path, object_key)
 VALUES (@id, @device_id, @source_path, @object_key)
 RETURNING

@@ -47,10 +47,12 @@ durability guarantee against a compromised server.
 
 ## License
 
-ward is dual-licensed — see [LICENSING.md](LICENSING.md) for the full map.
+ward is dual-licensed — see [LICENSING.md](LICENSING.md) for the reasoning and
+[REUSE.toml](REUSE.toml) for the authoritative path-to-license map.
 
-- **Client** (`cmd/ward` and its packages): [Apache 2.0](LICENSE-Apache-2.0) —
-  fully open source, do anything you like.
+- **Client** (`cmd/ward` and its packages):
+  [Apache 2.0](LICENSES/Apache-2.0.txt) — fully open source, do anything you
+  like.
 - **Server** (`cmd/ward-server` and its packages):
   [Functional Source License 1.1](LICENSE) (FSL-1.1-Apache-2.0). Self-host it,
   modify it, redistribute it — the only thing you can't do is run it as a

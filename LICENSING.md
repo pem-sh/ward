@@ -16,7 +16,7 @@ restriction.
 
 ## The two licenses
 
-### Server — [FSL-1.1-Apache-2.0](./LICENSE) (Functional Source License)
+### Server — [FSL-1.1-Apache-2.0](./LICENSES/FSL-1.1-ALv2.txt) (Functional Source License)
 
 SPDX identifier: `FSL-1.1-ALv2` (this is SPDX's registered short name for the
 "FSL v1.1, Apache 2.0 future license" template published at
@@ -29,17 +29,12 @@ to others as a commercial product or service that substitutes for ward or the
 hosted ward service. Two years after each version is released, that version
 automatically relicenses to Apache 2.0.
 
-Applies to the server and its supporting packages:
+Applies to the server binary, the packages only it imports (`internal/server`,
+`internal/store` including `migrations/` and `queries/`, `internal/blob`,
+`internal/credential`, `internal/app`, `internal/config`), and the deployment
+files that exist to run it.
 
-| Path | Role |
-|---|---|
-| `cmd/ward-server/` | Server entry point |
-| `internal/server/` | HTTP API, auth, signup, snapshots handlers |
-| `internal/store/` | Postgres persistence (incl. `migrations/`, `queries/`) |
-| `internal/blob/` | Object-storage (S3) layer |
-| `internal/credential/` | Server-side credential issuance/verification |
-
-### Client — [Apache-2.0](./LICENSE-Apache-2.0)
+### Client — [Apache-2.0](./LICENSES/Apache-2.0.txt)
 
 SPDX identifier: `Apache-2.0`.
 
@@ -47,28 +42,47 @@ The CLI and everything it links is fully open source under the Apache License
 2.0 — no field-of-use restriction — so it can be installed, packaged (Homebrew,
 distros), built against, and forked freely.
 
-Applies to the client and its supporting packages:
-
-| Path | Role |
-|---|---|
-| `cmd/ward/` | CLI entry point |
-| `internal/cli/` | Cobra commands (signup, backup, restore) |
-| `internal/client/` | HTTP client to the ward server |
-| `internal/clientconfig/` | Client configuration |
-| `internal/backup/` | Backup orchestration |
-| `internal/restore/` | Restore orchestration |
-| `internal/archive/` | Archive format |
+Applies to the CLI binary and the packages only it imports (`internal/cli`,
+`internal/client`, `internal/clientconfig`, `internal/backup`,
+`internal/restore`, `internal/archive`), plus the end-to-end suite in
+`test/e2e`, which drives the CLI and imports no server package.
 
 There is no shared/overlap package: the server binary and the client binary
 import completely disjoint sets of `internal/` packages, so every file falls
 cleanly under exactly one license.
 
-## Per-file source of truth
+Repository infrastructure that ships in neither binary — documentation, the
+Makefile, CI configuration, the license check itself — is Apache-2.0.
 
-Every Go source file carries an `SPDX-License-Identifier` header. If a file is
-ever copied out of this repo, that header — not this document — is the
-authoritative statement of its license. The table above is a convenience map;
-the headers govern.
+## Where the split is actually written down
+
+[`REUSE.toml`](./REUSE.toml) at the repo root is the authoritative map from
+path to license, following the [REUSE specification](https://reuse.software).
+The prose above describes the split; `REUSE.toml` defines it. If the two ever
+disagree, `REUSE.toml` is right and this document needs fixing.
+
+Every `.go` and `.sql` file additionally carries its own
+`SPDX-License-Identifier` header, so that a file copied out of this repo still
+states its own terms. Files that cannot carry a comment —
+`deploy/seaweedfs-s3.json` — are covered by `REUSE.toml` alone, which is why a
+header-only policy was not enough on its own.
+
+Both halves are checked on every pull request, so this cannot silently rot:
+
+- `reuse lint` (the `REUSE compliance` step in CI) fails if any file lacks
+  copyright or license information.
+- `test/license` fails if a tracked file matches no glob in `REUSE.toml`, if it
+  matches more than one, or if a `.go`/`.sql` header disagrees with the glob it
+  falls under. It runs under plain `go test ./...` — no extra tooling.
+
+Adding a new top-level directory means adding it to a glob in `REUSE.toml`.
+CI will tell you if you forget.
+
+The full license texts live in `LICENSES/`, where the REUSE spec requires them.
+The root `LICENSE` is a copy of `LICENSES/FSL-1.1-ALv2.txt`; it stays because
+GitHub only reads a root `LICENSE` when it labels the repository. The
+duplication is deliberate, and `test/license` fails if the two ever drift
+apart.
 
 ## Why this split
 
