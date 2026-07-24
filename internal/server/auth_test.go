@@ -24,7 +24,8 @@ func TestRequireAuthRejectsBadCredentials(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			called := false
-			h := New(nil, nil).requireAuth(func(http.ResponseWriter, *http.Request) { called = true })
+			srv, _ := newTestServer(nil, nil)
+			h := srv.requireAuth(func(http.ResponseWriter, *http.Request) { called = true })
 
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/v1/account", nil)

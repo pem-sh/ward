@@ -67,6 +67,11 @@ services:
         condition: service_completed_successfully
     environment:
       WARD_LISTEN_ADDR: ":8080"
+      # Passed through from the host so `WARD_LOG_LEVEL=debug docker compose up
+      # -d ward-server` works without editing this file. Debug also un-mutes the
+      # per-request line for /v1/health, which the healthcheck below hits every
+      # 2s — expect it to be noisy.
+      WARD_LOG_LEVEL: "${WARD_LOG_LEVEL:-info}"
       WARD_DATABASE_URL: "postgres://ward:ward@postgres:5432/ward?sslmode=disable"
       WARD_S3_ENDPOINT: "http://seaweedfs:8333"
       WARD_S3_PRESIGN_ENDPOINT: "http://localhost:8333"

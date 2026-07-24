@@ -3,6 +3,7 @@
 package config
 
 import (
+	"log/slog"
 	"testing"
 
 	"github.com/pem-sh/ward/internal/blob"
@@ -76,5 +77,53 @@ func TestLoadInvalidChecksums(t *testing.T) {
 
 	if _, err := Load(); err == nil {
 		t.Fatal("Load succeeded with invalid WARD_S3_CHECKSUMS, want error")
+	}
+}
+
+func TestLoadDefaultsLogLevelToInfo(t *testing.T) {
+	setRequired(t)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LogLevel != slog.LevelInfo {
+		t.Errorf("LogLevel = %v, want %v", cfg.LogLevel, slog.LevelInfo)
+	}
+}
+
+func TestLoadParsesLogLevel(t *testing.T) {
+	// slog's own parser is case-insensitive; confirm we inherit that rather
+	// than forcing operators to remember a casing convention.
+	for _, tc := range []struct {
+		env  string
+		want slog.Level
+	}{
+		{"debug", slog.LevelDebug},
+		{"INFO", slog.LevelInfo},
+		{"Warn", slog.LevelWarn},
+		{"error", slog.LevelError},
+	} {
+		t.Run(tc.env, func(t *testing.T) {
+			setRequired(t)
+			t.Setenv("WARD_LOG_LEVEL", tc.env)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.LogLevel != tc.want {
+				t.Errorf("LogLevel = %v, want %v", cfg.LogLevel, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadInvalidLogLevel(t *testing.T) {
+	setRequired(t)
+	t.Setenv("WARD_LOG_LEVEL", "bogus")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("Load succeeded with invalid WARD_LOG_LEVEL, want error")
 	}
 }

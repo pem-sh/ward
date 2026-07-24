@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 
 	"github.com/pem-sh/ward/internal/blob"
 	"github.com/pem-sh/ward/internal/config"
+	"github.com/pem-sh/ward/internal/logging"
 	"github.com/pem-sh/ward/internal/server"
 	"github.com/pem-sh/ward/internal/store"
 )
@@ -20,6 +22,12 @@ import (
 // the server itself fails. Run never calls os.Exit — the caller decides what a
 // failure means.
 func Run(ctx context.Context, cfg *config.Config) error {
+	// Built before anything else so migrations and store startup log at the
+	// configured level. SetDefault covers any library that reaches for the
+	// package-level logger.
+	logger := logging.New(os.Stderr, cfg.LogLevel)
+	slog.SetDefault(logger)
+
 	// Migrations run before the pool opens. They take an advisory lock and
 	// use their own connection, and nothing should serve traffic until the
 	// schema they expect actually exists.
@@ -43,6 +51,6 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		return fmt.Errorf("app: listen on %s: %w", cfg.ListenAddr, err)
 	}
 
-	slog.Info("ward-server listening", "addr", ln.Addr().String())
-	return serve(ctx, ln, server.New(st, blobs).Routes())
+	logger.Info("ward-server listening", "addr", ln.Addr().String())
+	return serve(ctx, ln, server.New(st, blobs, logger).Routes())
 }

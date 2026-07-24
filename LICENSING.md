@@ -31,8 +31,8 @@ automatically relicenses to Apache 2.0.
 
 Applies to the server binary, the packages only it imports (`internal/server`,
 `internal/store` including `migrations/` and `queries/`, `internal/blob`,
-`internal/credential`, `internal/app`, `internal/config`), and the deployment
-files that exist to run it.
+`internal/credential`, `internal/app`, `internal/config`, `internal/logging`),
+and the deployment files that exist to run it.
 
 ### Client — [Apache-2.0](./LICENSES/Apache-2.0.txt)
 

@@ -5,11 +5,11 @@ package server
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/pem-sh/ward/internal/credential"
+	"github.com/pem-sh/ward/internal/logging"
 	"github.com/pem-sh/ward/internal/store"
 )
 
@@ -24,42 +24,50 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw, ok := bearerToken(r)
 		if !ok {
-			unauthorized(w)
+			unauthorized(r.Context(), w)
 			return
 		}
 
 		tokenID, secret, err := credential.Parse(raw)
 		if err != nil {
-			unauthorized(w)
+			unauthorized(r.Context(), w)
 			return
 		}
 
 		dev, err := s.store.DeviceByTokenID(r.Context(), tokenID)
 		if err != nil {
 			if !errors.Is(err, store.ErrNotFound) {
-				slog.Error("lookup device", "error", err)
+				logging.From(r.Context()).Error("lookup device", "error", err)
 			}
-			unauthorized(w)
+			unauthorized(r.Context(), w)
 			return
 		}
 
 		valid, err := credential.Verify(secret, dev.CredentialHash)
 		if err != nil {
-			slog.Error("verify credential", "error", err, "device_id", dev.ID)
-			unauthorized(w)
+			logging.From(r.Context()).Error("verify credential", "error", err, "device_id", dev.ID)
+			unauthorized(r.Context(), w)
 			return
 		}
 		if !valid {
-			unauthorized(w)
+			unauthorized(r.Context(), w)
 			return
 		}
 
 		if err := s.store.TouchDevice(r.Context(), dev.ID); err != nil {
 			// Not fatal: last_seen_at is a convenience, not a control.
-			slog.Warn("touch device", "error", err, "device_id", dev.ID)
+			logging.From(r.Context()).Warn("touch device", "error", err, "device_id", dev.ID)
 		}
 
-		next(w, r.WithContext(context.WithValue(r.Context(), deviceContextKey, dev)))
+		// The scope is absent when a handler test calls requireAuth directly,
+		// without the middleware that allocates it.
+		if scope := scopeFromContext(r.Context()); scope != nil {
+			scope.deviceID = dev.ID
+		}
+
+		ctx := context.WithValue(r.Context(), deviceContextKey, dev)
+		ctx = logging.Into(ctx, logging.From(ctx).With("device_id", dev.ID))
+		next(w, r.WithContext(ctx))
 	}
 }
 
@@ -84,6 +92,6 @@ func bearerToken(r *http.Request) (string, bool) {
 	return token, token != ""
 }
 
-func unauthorized(w http.ResponseWriter) {
-	writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "a valid machine credential is required")
+func unauthorized(ctx context.Context, w http.ResponseWriter) {
+	writeError(ctx, w, http.StatusUnauthorized, "UNAUTHORIZED", "a valid machine credential is required")
 }
