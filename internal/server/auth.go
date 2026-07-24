@@ -24,13 +24,13 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw, ok := bearerToken(r)
 		if !ok {
-			unauthorized(w)
+			unauthorized(r.Context(), w)
 			return
 		}
 
 		tokenID, secret, err := credential.Parse(raw)
 		if err != nil {
-			unauthorized(w)
+			unauthorized(r.Context(), w)
 			return
 		}
 
@@ -39,18 +39,18 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			if !errors.Is(err, store.ErrNotFound) {
 				slog.Error("lookup device", "error", err)
 			}
-			unauthorized(w)
+			unauthorized(r.Context(), w)
 			return
 		}
 
 		valid, err := credential.Verify(secret, dev.CredentialHash)
 		if err != nil {
 			slog.Error("verify credential", "error", err, "device_id", dev.ID)
-			unauthorized(w)
+			unauthorized(r.Context(), w)
 			return
 		}
 		if !valid {
-			unauthorized(w)
+			unauthorized(r.Context(), w)
 			return
 		}
 
@@ -84,6 +84,6 @@ func bearerToken(r *http.Request) (string, bool) {
 	return token, token != ""
 }
 
-func unauthorized(w http.ResponseWriter) {
-	writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "a valid machine credential is required")
+func unauthorized(ctx context.Context, w http.ResponseWriter) {
+	writeError(ctx, w, http.StatusUnauthorized, "UNAUTHORIZED", "a valid machine credential is required")
 }

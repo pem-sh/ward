@@ -23,15 +23,15 @@ func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 	acct, err := s.store.AccountByID(r.Context(), dev.AccountID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "account not found")
+			writeError(r.Context(), w, http.StatusNotFound, "NOT_FOUND", "account not found")
 			return
 		}
 		slog.Error("load account", "error", err)
-		writeError(w, http.StatusInternalServerError, "INTERNAL", "could not load the account")
+		writeError(r.Context(), w, http.StatusInternalServerError, "INTERNAL", "could not load the account")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, accountResponse{
+	writeJSON(r.Context(), w, http.StatusOK, accountResponse{
 		AccountID:       acct.ID,
 		Email:           acct.Email,
 		Plan:            acct.Plan,

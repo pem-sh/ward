@@ -4,9 +4,11 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
-	"log/slog"
 	"net/http"
+
+	"github.com/pem-sh/ward/internal/logging"
 )
 
 // Server holds the dependencies shared by every HTTP handler.
@@ -34,24 +36,24 @@ func (s *Server) Routes() http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(r.Context(), w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 // writeJSON serializes body as the response. Encoding failures are logged
 // rather than returned: the status line is already committed by then.
-func writeJSON(w http.ResponseWriter, status int, body any) {
+func writeJSON(ctx context.Context, w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(body); err != nil {
-		slog.Error("write json response", "error", err)
+		logging.From(ctx).Error("write json response", "error", err)
 	}
 }
 
 // writeError emits the P1 error envelope. P7 extends this shape with
 // "hint" and "retryable"; the nesting under "error" exists now so that
 // addition stays additive.
-func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]any{
+func writeError(ctx context.Context, w http.ResponseWriter, status int, code, message string) {
+	writeJSON(ctx, w, status, map[string]any{
 		"error": map[string]string{"code": code, "message": message},
 	})
 }
