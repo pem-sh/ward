@@ -83,7 +83,7 @@ func Into(ctx context.Context, l *slog.Logger) context.Context
 func From(ctx context.Context) *slog.Logger
 ```
 
-`New` wraps `tint.NewHandler` with `TimeFormat: "15:04:05.000"` and derives
+`New` wraps `tint.NewTextHandler` with `TimeFormat: "15:04:05.000"` and derives
 `NoColor` from the writer:
 
 ```go

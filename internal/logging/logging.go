@@ -33,7 +33,7 @@ func New(w io.Writer, level slog.Level) *slog.Logger {
 		}
 	}
 
-	return slog.New(tint.NewHandler(w, &tint.Options{
+	return slog.New(tint.NewTextHandler(w, &tint.Options{
 		Level:      level,
 		TimeFormat: "15:04:05.000",
 		NoColor:    noColor,
