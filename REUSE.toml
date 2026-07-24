@@ -29,6 +29,7 @@ path = [
     "internal/blob/**",
     "internal/config/**",
     "internal/credential/**",
+    "internal/logging/**",
     "internal/server/**",
     "internal/store/**",
     "deploy/**",
