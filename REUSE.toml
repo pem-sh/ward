@@ -1,0 +1,79 @@
+version = 1
+
+# This file is the single map from path to license for the whole repo. It is
+# the one place the client/server split is written down: LICENSING.md describes
+# the split in prose and points here, and test/license/license_test.go reads
+# this file to check that every tracked file is covered by exactly one glob
+# below and that every .go and .sql header agrees with the glob it falls under.
+#
+# Two things to know before editing:
+#
+#   - Only one annotation table applies to any given file, so the copyright
+#     line is repeated in each table rather than declared once against "**".
+#     A catch-all table would be silently ignored for every file a license
+#     table already covers, which is all of them.
+#
+#   - `precedence = "aggregate"` applies these annotations *in addition to* the
+#     SPDX header in the file itself, rather than only where a header is
+#     missing. Files that cannot carry a comment — deploy/seaweedfs-s3.json —
+#     are covered here and nowhere else.
+#
+# Adding a top-level directory? Add it to a glob here, or CI fails.
+
+# Server — source-available, no competing hosted service. Includes the
+# container and compose definitions, which exist to build and run the server.
+[[annotations]]
+path = [
+    "cmd/ward-server/**",
+    "internal/app/**",
+    "internal/blob/**",
+    "internal/config/**",
+    "internal/credential/**",
+    "internal/server/**",
+    "internal/store/**",
+    "deploy/**",
+    "Dockerfile",
+    "docker-compose.yml",
+    "LICENSE",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright 2026 Ethan Mick"
+SPDX-License-Identifier = "FSL-1.1-ALv2"
+
+# Client — plain Apache 2.0, so it can be packaged and forked freely. The e2e
+# suite is here because it drives the client binary and imports no server
+# package; a fork of the client should get the test that proves it works.
+[[annotations]]
+path = [
+    "cmd/ward/**",
+    "internal/archive/**",
+    "internal/backup/**",
+    "internal/cli/**",
+    "internal/client/**",
+    "internal/clientconfig/**",
+    "internal/restore/**",
+    "test/e2e/**",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright 2026 Ethan Mick"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Repository meta: docs, build, CI, and the license check itself. Nothing here
+# ships in either binary, so it takes the permissive license.
+[[annotations]]
+path = [
+    "*.md",
+    "docs/**",
+    ".github/**",
+    "test/license/**",
+    "Makefile",
+    "go.mod",
+    "go.sum",
+    "REUSE.toml",
+    ".golangci.yml",
+    ".gitignore",
+    ".dockerignore",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright 2026 Ethan Mick"
+SPDX-License-Identifier = "Apache-2.0"

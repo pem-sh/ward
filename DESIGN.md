@@ -262,7 +262,7 @@ Billing rails:
 
 ## 11. Open Core Split
 
-Single repo, Apache-2.0, client + server. Everything needed to self-host is open: full API, provisioning-protocol implementation, scheduler integration, immutability enforcement, the agent skill.
+Single repo, two licenses: the client is Apache-2.0 and the server is FSL-1.1-ALv2, which converts to Apache-2.0 two years after each release. `REUSE.toml` maps every path to its license and CI enforces it; `LICENSING.md` explains the split. Everything needed to self-host is open: full API, provisioning-protocol implementation, scheduler integration, immutability enforcement, the agent skill.
 
 Hosted-only (closed or config-gated): Stripe billing wiring, Projects catalog registration, multi-tenant ops tooling. The line: **features of the product are open; features of the business are not.**
 

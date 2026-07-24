@@ -42,6 +42,13 @@ jobs:
         with:
           version: v2.12.2
 
+      # Proves every file is covered by a REUSE.toml glob, including the ones
+      # that cannot carry a comment header. The companion check — that each
+      # .go/.sql header agrees with the glob it falls under — is a Go test, so
+      # it runs in the test job and on developer machines with no extra tools.
+      - name: REUSE compliance
+        uses: fsfe/reuse-action@v6
+
   test:
     name: Unit tests
     runs-on: ubuntu-latest
