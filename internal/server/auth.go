@@ -59,7 +59,15 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			logging.From(r.Context()).Warn("touch device", "error", err, "device_id", dev.ID)
 		}
 
-		next(w, r.WithContext(context.WithValue(r.Context(), deviceContextKey, dev)))
+		// The scope is absent when a handler test calls requireAuth directly,
+		// without the middleware that allocates it.
+		if scope := scopeFromContext(r.Context()); scope != nil {
+			scope.deviceID = dev.ID
+		}
+
+		ctx := context.WithValue(r.Context(), deviceContextKey, dev)
+		ctx = logging.Into(ctx, logging.From(ctx).With("device_id", dev.ID))
+		next(w, r.WithContext(ctx))
 	}
 }
 

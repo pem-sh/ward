@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/pem-sh/ward/internal/credential"
 	"github.com/pem-sh/ward/internal/store"
 )
 
@@ -171,5 +172,32 @@ func TestHandlerLogsShareRequestID(t *testing.T) {
 	}
 	if checked == 0 {
 		t.Fatal("no handler log records to check")
+	}
+}
+
+func TestMiddlewareIncludesDeviceIDAfterAuth(t *testing.T) {
+	cred, err := credential.Generate()
+	if err != nil {
+		t.Fatalf("credential.Generate: %v", err)
+	}
+
+	st := &fakeStore{
+		deviceByTokenID: func(context.Context, string) (store.Device, error) {
+			return store.Device{ID: "dev_7f3a", AccountID: "acct_1", CredentialHash: cred.Hash}, nil
+		},
+		touchDevice: func(context.Context, string) error { return nil },
+		listSnapshots: func(context.Context, string) ([]store.Snapshot, error) {
+			return nil, nil
+		},
+	}
+
+	srv, rec := newTestServer(st, nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/snapshots", nil)
+	req.Header.Set("Authorization", "Bearer "+cred.Raw)
+
+	srv.Routes().ServeHTTP(httptest.NewRecorder(), req)
+
+	if got := mustAttr(t, requestRecord(t, rec), "device_id"); got != "dev_7f3a" {
+		t.Errorf("device_id = %q, want dev_7f3a", got)
 	}
 }
