@@ -4,6 +4,9 @@ package server
 
 import (
 	"context"
+	"log/slog"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/pem-sh/ward/internal/store"
@@ -112,4 +115,63 @@ func (f *fakeBlobs) PresignGet(ctx context.Context, key, versionID string, ttl t
 		panic("fakeBlobs: unexpected call to PresignGet")
 	}
 	return f.presignGet(ctx, key, versionID, ttl)
+}
+
+// recorder collects records from every handler derived from it, so a
+// sub-logger built with With still reports into the same place.
+type recorder struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (r *recorder) Records() []slog.Record {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.records)
+}
+
+// recordingHandler captures slog.Records instead of formatting them, so
+// assertions never couple to the handler's rendering.
+type recordingHandler struct {
+	rec   *recorder
+	attrs []slog.Attr
+}
+
+func (h *recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	r = r.Clone()
+	r.AddAttrs(h.attrs...)
+	h.rec.mu.Lock()
+	defer h.rec.mu.Unlock()
+	h.rec.records = append(h.rec.records, r)
+	return nil
+}
+
+func (h *recordingHandler) WithAttrs(as []slog.Attr) slog.Handler {
+	// Clip is required: without it, sibling loggers derived from the same
+	// parent share a backing array and overwrite each other's attrs.
+	return &recordingHandler{rec: h.rec, attrs: append(slices.Clip(h.attrs), as...)}
+}
+
+func (h *recordingHandler) WithGroup(string) slog.Handler { return h }
+
+// newTestServer builds a Server whose logs are captured rather than printed.
+func newTestServer(st Store, blobs BlobStore) (*Server, *recorder) {
+	rec := &recorder{}
+	return New(st, blobs, slog.New(&recordingHandler{rec: rec})), rec
+}
+
+// findAttr returns the value of key on rec, if present.
+func findAttr(rec slog.Record, key string) (slog.Value, bool) {
+	var v slog.Value
+	found := false
+	rec.Attrs(func(a slog.Attr) bool {
+		if a.Key == key {
+			v, found = a.Value, true
+			return false
+		}
+		return true
+	})
+	return v, found
 }

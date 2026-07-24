@@ -14,7 +14,8 @@ func TestSignupRejectsMissingEmail(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/signup", strings.NewReader(`{}`))
 
-	New(nil, nil).Routes().ServeHTTP(rec, req)
+	srv, _ := newTestServer(nil, nil)
+	srv.Routes().ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
@@ -36,7 +37,8 @@ func TestSignupRejectsMalformedJSON(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/signup", strings.NewReader(`{`))
 
-	New(nil, nil).Routes().ServeHTTP(rec, req)
+	srv, _ := newTestServer(nil, nil)
+	srv.Routes().ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)

@@ -39,7 +39,8 @@ func TestHandleListSnapshotsReturnsStoredSnapshots(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := withDevice(httptest.NewRequest(http.MethodGet, "/v1/snapshots", nil), testDevice())
 
-	New(st, nil).handleListSnapshots(rec, req)
+	srv, _ := newTestServer(st, nil)
+	srv.handleListSnapshots(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -89,7 +90,8 @@ func TestHandleDownloadSnapshotPresignsCommittedSnapshot(t *testing.T) {
 	req := withDevice(httptest.NewRequest(http.MethodGet, "/v1/snapshots/snap-1/download", nil), testDevice())
 	req.SetPathValue("id", "snap-1")
 
-	New(st, blobs).handleDownloadSnapshot(rec, req)
+	srv, _ := newTestServer(st, blobs)
+	srv.handleDownloadSnapshot(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -116,7 +118,8 @@ func TestHandleDownloadSnapshotRejectsUncommitted(t *testing.T) {
 	req := withDevice(httptest.NewRequest(http.MethodGet, "/v1/snapshots/snap-1/download", nil), testDevice())
 	req.SetPathValue("id", "snap-1")
 
-	New(st, &fakeBlobs{}).handleDownloadSnapshot(rec, req)
+	srv, _ := newTestServer(st, &fakeBlobs{})
+	srv.handleDownloadSnapshot(rec, req)
 
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusConflict)
