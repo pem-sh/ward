@@ -1,0 +1,16 @@
+version: "2"
+
+run:
+  # Without this the e2e package is invisible to the linter — every file in it
+  # is behind `//go:build e2e`.
+  build-tags:
+    - e2e
+
+linters:
+  default: standard
+
+issues:
+  # Defaults cap a repeated issue at 3 and hide the rest, which makes a clean
+  # run look cleaner than it is.
+  max-same-issues: 0
+  max-issues-per-linter: 0

@@ -25,8 +25,8 @@ func newBackupCommand() *cobra.Command {
 				return err
 			}
 
-			fmt.Fprintf(cmd.OutOrStdout(), "Backed up %s\n", args[0])
-			fmt.Fprintf(cmd.OutOrStdout(), "  snapshot %s (%d bytes)\n", snap.SnapshotID, snap.SizeBytes)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Backed up %s\n", args[0])
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  snapshot %s (%d bytes)\n", snap.SnapshotID, snap.SizeBytes)
 			return nil
 		},
 	}

@@ -50,8 +50,8 @@ func newSignupCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Account created for %s\n", result.Email)
-			fmt.Fprintf(cmd.OutOrStdout(), "Credential saved to %s\n", dir)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Account created for %s\n", result.Email)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Credential saved to %s\n", dir)
 			return nil
 		},
 	}

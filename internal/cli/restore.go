@@ -26,8 +26,8 @@ func newRestoreCommand() *cobra.Command {
 				return err
 			}
 
-			fmt.Fprintf(cmd.OutOrStdout(), "Restored snapshot %s to %s\n", snap.SnapshotID, out)
-			fmt.Fprintf(cmd.OutOrStdout(), "  original path %s\n", snap.SourcePath)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Restored snapshot %s to %s\n", snap.SnapshotID, out)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  original path %s\n", snap.SourcePath)
 			return nil
 		},
 	}
